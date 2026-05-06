@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>L-ONE ITOps Platform</title>
+    <!--
+      ⚠ 망분리(폐쇄망) 환경 정책:
+      외부 CDN 폰트/스크립트 일체 사용 금지.
+      시스템 기본 폰트 + 한글 폰트 fallback 사용.
+
+      향후 사내 폰트 배포 시:
+      /public/fonts/ 폴더에 woff2 배치 후 index.css에서 @font-face 정의.
+    -->
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,618 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   THEME SYSTEM — 4가지 테마를 [data-theme] 속성으로 토글
+   - capital  : 롯데캐피탈 빨강 계열 (사내 컴플라이언스, 기본)
+   - paran    : 파랑 계열 (Tailwind 표준, 안전/메이저)
+   - dark     : 다크 (IT운영도구, 고수)
+   - clean    : 깔끔한 흰색 + 흑백 미니멀
+   ============================================================ */
+
+/* 1. 기본(=capital): 롯데캐피탈 코퍼레이트 빨강 */
+:root,
+[data-theme="capital"] {
+  --c-bg: 250 250 247;          /* #FAFAF7 - 따뜻한 화이트 */
+  --c-surface: 255 255 255;     /* 흰 카드 */
+  --c-surface2: 245 244 240;    /* 더 옅은 베이지톤 */
+  --c-border: 226 224 217;      /* 옅은 베이지 보더 */
+  --c-text: 28 25 23;           /* 거의 검정 */
+  --c-muted: 120 113 108;       /* 회색-갈색 */
+  --c-brand: 196 30 58;         /* 롯데 레드 */
+  --c-brand2: 145 22 43;        /* 진한 레드(헤더용) */
+  --c-success: 22 101 52;
+  --c-warn: 217 119 6;
+  --c-danger: 185 28 28;
+  --c-info: 14 116 144;
+}
+
+/* 2. 파랑(paran): Tailwind 기본, 안전한 느낌 */
+[data-theme="paran"] {
+  --c-bg: 248 250 252;
+  --c-surface: 255 255 255;
+  --c-surface2: 241 245 249;
+  --c-border: 226 232 240;
+  --c-text: 15 23 42;
+  --c-muted: 100 116 139;
+  --c-brand: 37 99 235;
+  --c-brand2: 30 64 175;
+  --c-success: 22 101 52;
+  --c-warn: 180 83 9;
+  --c-danger: 220 38 38;
+  --c-info: 14 116 144;
+}
+
+/* 3. 다크: IT 운영도구 느낌 */
+[data-theme="dark"] {
+  --c-bg: 14 17 22;             /* 깊은 차콜 */
+  --c-surface: 22 27 34;        /* 카드 */
+  --c-surface2: 30 36 44;
+  --c-border: 48 54 61;
+  --c-text: 230 232 235;
+  --c-muted: 139 148 158;
+  --c-brand: 248 113 113;       /* 부드러운 레드 (다크에서 잘 보이도록) */
+  --c-brand2: 239 68 68;
+  --c-success: 74 222 128;
+  --c-warn: 251 146 60;
+  --c-danger: 248 113 113;
+  --c-info: 96 165 250;
+}
+
+/* 4. 클린: 흑백 미니멀 */
+[data-theme="clean"] {
+  --c-bg: 255 255 255;
+  --c-surface: 255 255 255;
+  --c-surface2: 250 250 250;
+  --c-border: 229 229 229;
+  --c-text: 23 23 23;
+  --c-muted: 115 115 115;
+  --c-brand: 23 23 23;
+  --c-brand2: 0 0 0;
+  --c-success: 21 128 61;
+  --c-warn: 161 98 7;
+  --c-danger: 153 27 27;
+  --c-info: 30 64 175;
+}
+
+/* ============================================================
+   BASE
+   ============================================================ */
+html, body, #root {
+  height: 100%;
+}
+body {
+  background-color: rgb(var(--c-bg));
+  color: rgb(var(--c-text));
+  font-family: "Pretendard Variable", Pretendard, system-ui, -apple-system,
+    BlinkMacSystemFont, sans-serif;
+  font-feature-settings: "ss06", "tnum";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  line-height: 1.5;
+}
+
+/* 모든 transition은 테마 전환 부드럽게 */
+* {
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.12s ease;
+}
+
+/* 스크롤바 */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--c-border));
+  border-radius: 6px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--c-muted) / 0.5);
+}
+
+/* ============================================================
+   COMPONENTS - 엔지니어용 고밀도 모드
+   ============================================================ */
+@layer components {
+  .card {
+    @apply bg-surface border border-border rounded-md;
+  }
+  .card-hover {
+    @apply hover:shadow-card transition-shadow;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 px-2.5 py-1
+           rounded text-xs font-medium transition-colors focus:outline-none
+           disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn bg-brand text-white hover:bg-brand2;
+  }
+  .btn-ghost {
+    @apply btn text-text hover:bg-surface2 border border-border;
+  }
+  .btn-danger {
+    @apply btn bg-danger text-white hover:opacity-90;
+  }
+  .btn-icon {
+    @apply inline-flex items-center justify-center w-6 h-6 rounded
+           text-muted hover:text-text hover:bg-surface2 transition-colors;
+  }
+  .input {
+    @apply w-full px-2 py-1 bg-surface border border-border rounded
+           text-xs text-text placeholder-muted
+           focus:outline-none focus:ring-1 focus:ring-brand focus:border-brand;
+  }
+  .input-sm {
+    @apply px-1.5 py-0.5 text-xs;
+  }
+  .label {
+    @apply block text-[10px] font-medium text-muted mb-1 uppercase tracking-wider;
+  }
+  /* 사각 배지 (둥근 모서리 최소화 - 엔지니어용) */
+  .badge {
+    @apply inline-flex items-center px-1.5 py-px rounded text-[10px] font-medium leading-tight;
+  }
+  .badge-red    { background-color: rgb(var(--c-danger) / 0.12);   color: rgb(var(--c-danger)); }
+  .badge-orange { background-color: rgb(var(--c-warn) / 0.15);     color: rgb(var(--c-warn)); }
+  .badge-yellow { background-color: rgb(234 179 8 / 0.15);         color: rgb(161 98 7); }
+  .badge-green  { background-color: rgb(var(--c-success) / 0.12); color: rgb(var(--c-success)); }
+  .badge-gray   { background-color: rgb(var(--c-muted) / 0.12);   color: rgb(var(--c-muted)); }
+  .badge-blue   { background-color: rgb(var(--c-info) / 0.12);    color: rgb(var(--c-info)); }
+
+  /* 데이터 테이블 - 핵심 */
+  .data-table {
+    @apply w-full text-xs border-collapse;
+  }
+  .data-table thead th {
+    @apply px-2 py-1.5 text-left font-semibold text-muted uppercase tracking-wider
+           border-b border-border bg-surface2 whitespace-nowrap select-none;
+    font-size: 10px;
+  }
+  .data-table thead th.sortable {
+    @apply cursor-pointer hover:text-text;
+  }
+  .data-table tbody td {
+    @apply px-2 py-1 border-b border-border whitespace-nowrap
+           overflow-hidden text-ellipsis;
+    max-width: 280px;
+  }
+  .data-table tbody tr:hover {
+    background-color: rgb(var(--c-surface2));
+  }
+  .data-table .mono {
+    font-family: "JetBrains Mono", "D2Coding", ui-monospace, monospace;
+    font-size: 11px;
+  }
+}
+
+/* 다크 테마 미세 조정 */
+[data-theme="dark"] .badge-yellow { color: rgb(250 204 21); }
+
+/* fade-in */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.fade-in { animation: fadeIn 0.15s ease-out; }
+
+/* 사이드바 메뉴 깜박임 — 보안점검시작 시선 유도 (5초간) */
+@keyframes navBlink {
+  0%, 100% {
+    background: rgb(var(--c-brand) / 0.08);
+    box-shadow: 0 0 0 1px rgb(var(--c-brand) / 0.3);
+  }
+  50% {
+    background: rgb(var(--c-brand) / 0.25);
+    box-shadow: 0 0 8px 0 rgb(var(--c-brand) / 0.45);
+  }
+}
+.nav-blink {
+  animation: navBlink 0.8s ease-in-out infinite;
+}
+
+/* v0.95 - 선택된 메뉴 우측 톱니바퀴 회전 */
+@keyframes navSpin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+.nav-spin {
+  animation: navSpin 4s linear infinite;
+  transform-origin: center;
+}
+
+/* 로그인 화면 배경 */
+.login-bg {
+  background:
+    radial-gradient(ellipse at top right, rgb(var(--c-brand) / 0.08), transparent 50%),
+    radial-gradient(ellipse at bottom left, rgb(var(--c-brand2) / 0.06), transparent 50%),
+    rgb(var(--c-bg));
+}
+
+/* ============================================================
+   SecurityScanKit 통합 호환 변수 (W8-1+)
+   SSK는 --bg-card, --accent 등을 쓰는데, itops는 --c-* 를 씀.
+   /security 페이지 안에서만 SSK 변수를 itops 변수로 자동 매핑.
+   ============================================================ */
+.security-scope {
+  --bg-base:      rgb(var(--c-bg));
+  --bg-card:      rgb(var(--c-surface));
+  --bg-card2:     rgb(var(--c-surface2));
+  --bg-input:     rgb(var(--c-surface2));
+  --bg-hover:     rgb(var(--c-surface2));
+  --bg-active:    rgb(var(--c-brand) / 0.12);
+  --bdr:          rgb(var(--c-border));
+  --bdr2:         rgb(var(--c-border));
+  --txt:          rgb(var(--c-text));
+  --txt2:         rgb(var(--c-text));
+  --txt3:         rgb(var(--c-muted));
+  --accent:       rgb(var(--c-brand));
+  --accent-dim:   rgb(var(--c-brand) / 0.15);
+  --accent-text:  rgb(var(--c-brand));
+  --section-text: rgb(var(--c-muted));
+  --shadow:       0 1px 3px rgba(0,0,0,.06);
+  --danger:       rgb(var(--c-danger));
+  --warn:         rgb(var(--c-warn));
+  --ok:           rgb(var(--c-success));
+}
+
+/* SSK 스타일의 보안 카드/배지 - itops 컴팩트 모드로 */
+.security-scope .sec-card {
+  background: var(--bg-card);
+  border: 1px solid var(--bdr);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.security-scope .sec-kpi {
+  background: var(--bg-card);
+  border: 1px solid var(--bdr);
+  border-left: 3px solid var(--accent);
+  border-radius: 4px;
+  padding: 8px 12px;
+}
+.security-scope .sev-crit { color: rgb(var(--c-danger)); }
+.security-scope .sev-high { color: rgb(var(--c-warn)); }
+.security-scope .sev-med  { color: rgb(202 138 4); }
+.security-scope .sev-low  { color: rgb(var(--c-success)); }
+.security-scope .sev-info { color: rgb(var(--c-info)); }
+
+/* ============================================================
+   정보보호(SSK) 페이지 itops-tight 톤 강제 적용
+   본부장님 지적: "SSK 톤이 둥글둥글해서 아마추어 느낌, 사이드바처럼 단정하게"
+   
+   원칙:
+   - SSK 페이지 코드는 한 줄도 안 건드림
+   - .security-scope 안에서만 CSS 우선순위로 SSK 인라인 style 오버라이드
+   - itops 톤: 11~12px / 사각 코너 / 컴팩트 패딩 / 단정한 색
+   ============================================================ */
+
+/* 폰트 크기 강제 — SSK는 13~16px, itops는 11~12px */
+.security-scope { font-size: 12px; }
+.security-scope * { font-family: inherit; }
+.security-scope h1 { font-size: 15px !important; font-weight: 600 !important; }
+.security-scope h2 { font-size: 13px !important; font-weight: 600 !important; }
+.security-scope h3 { font-size: 12px !important; font-weight: 600 !important; }
+
+/* 입력 필드 — SSK 큼직한 입력칸을 itops 컴팩트로 */
+.security-scope input[type="text"],
+.security-scope input[type="email"],
+.security-scope input[type="tel"],
+.security-scope input[type="number"],
+.security-scope input[type="search"],
+.security-scope input[type="password"],
+.security-scope input:not([type]),
+.security-scope select,
+.security-scope textarea {
+  font-size: 12px !important;
+  padding: 5px 9px !important;
+  border-radius: 4px !important;
+  border-width: 1px !important;
+  height: auto !important;
+  min-height: 28px !important;
+  line-height: 1.4 !important;
+}
+.security-scope textarea { min-height: 60px !important; }
+.security-scope select { min-height: 28px !important; padding-right: 24px !important; }
+
+/* 라벨 */
+.security-scope label {
+  font-size: 11px !important;
+  font-weight: 500 !important;
+}
+
+/* 버튼 — SSK 큰 버튼을 itops 컴팩트로 */
+.security-scope button {
+  font-size: 12px !important;
+  padding: 5px 11px !important;
+  border-radius: 4px !important;
+  font-weight: 600 !important;
+  min-height: 28px !important;
+  line-height: 1.3 !important;
+}
+.security-scope button[style*="padding:7px 14px"],
+.security-scope button[style*="padding: 7px 14px"] {
+  padding: 5px 11px !important;
+}
+
+/* 카드/패널 — SSK 둥근 10px 코너를 itops 5px로, 패딩 축소 */
+.security-scope [style*="borderRadius:10"],
+.security-scope [style*="borderRadius: 10"],
+.security-scope [style*="border-radius:10"],
+.security-scope [style*="border-radius: 10"] {
+  border-radius: 5px !important;
+}
+.security-scope [style*="borderRadius:8"],
+.security-scope [style*="borderRadius: 8"],
+.security-scope [style*="border-radius:8"],
+.security-scope [style*="border-radius: 8"] {
+  border-radius: 4px !important;
+}
+.security-scope [style*="borderRadius:6"],
+.security-scope [style*="borderRadius: 6"],
+.security-scope [style*="border-radius:6"],
+.security-scope [style*="border-radius: 6"] {
+  border-radius: 4px !important;
+}
+
+/* SSK 13px 글자를 12px로 (가독성 유지하면서 단정하게) */
+.security-scope [style*="fontSize:13"],
+.security-scope [style*="fontSize: 13"],
+.security-scope [style*="font-size:13"],
+.security-scope [style*="font-size: 13"] {
+  font-size: 12px !important;
+}
+/* SSK 14~16px도 살짝 줄임 (강조 텍스트는 유지) */
+.security-scope [style*="fontSize:14"],
+.security-scope [style*="fontSize: 14"],
+.security-scope [style*="font-size:14"],
+.security-scope [style*="font-size: 14"] {
+  font-size: 12.5px !important;
+}
+.security-scope [style*="fontSize:16"],
+.security-scope [style*="fontSize: 16"],
+.security-scope [style*="font-size:16"],
+.security-scope [style*="font-size: 16"] {
+  font-size: 13px !important;
+}
+.security-scope [style*="fontSize:18"],
+.security-scope [style*="font-size:18"] {
+  font-size: 14px !important;
+}
+
+/* 패딩 축소 — SSK 16~22px → itops 8~12px */
+.security-scope [style*="padding:30px 22px"],
+.security-scope [style*="padding: 30px 22px"] {
+  padding: 14px 16px !important;
+}
+.security-scope [style*="padding:16px 18px"],
+.security-scope [style*="padding: 16px 18px"] {
+  padding: 10px 12px !important;
+}
+.security-scope [style*="padding:16px"]:not([style*="padding:16px "]),
+.security-scope [style*="padding: 16px"]:not([style*="padding: 16px "]) {
+  padding: 10px !important;
+}
+.security-scope [style*="padding:22px"],
+.security-scope [style*="padding: 22px"] {
+  padding: 12px !important;
+}
+.security-scope [style*="padding:14px 18px"],
+.security-scope [style*="padding: 14px 18px"] {
+  padding: 8px 12px !important;
+}
+.security-scope [style*="padding:10px 14px"],
+.security-scope [style*="padding: 10px 14px"] {
+  padding: 6px 10px !important;
+}
+.security-scope [style*="padding:10px 12px"],
+.security-scope [style*="padding: 10px 12px"] {
+  padding: 6px 9px !important;
+}
+.security-scope [style*="padding:9px 14px"],
+.security-scope [style*="padding: 9px 14px"] {
+  padding: 5px 10px !important;
+}
+
+/* 큰 이모지(20px+) 살짝 줄이기 — 단정한 톤 */
+.security-scope [style*="fontSize:20"],
+.security-scope [style*="font-size:20"] {
+  font-size: 15px !important;
+}
+.security-scope [style*="fontSize:24"],
+.security-scope [style*="font-size:24"] {
+  font-size: 17px !important;
+}
+
+/* 테이블 행 컴팩트 */
+.security-scope table { font-size: 12px !important; }
+.security-scope table td,
+.security-scope table th {
+  padding: 5px 8px !important;
+  font-size: 12px !important;
+}
+.security-scope table th {
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+/* 둥근 둥근 element를 살짝 각지게 (8~16px → 4~6px) */
+.security-scope [style*="borderRadius:16"],
+.security-scope [style*="border-radius:16"] {
+  border-radius: 6px !important;
+}
+.security-scope [style*="borderRadius:12"],
+.security-scope [style*="border-radius:12"] {
+  border-radius: 5px !important;
+}
+.security-scope [style*="borderRadius:20"],
+.security-scope [style*="border-radius:20"] {
+  border-radius: 6px !important;
+}
+.security-scope [style*="borderRadius:999"],
+.security-scope [style*="border-radius:999"] {
+  border-radius: 4px !important;
+}
+.security-scope [style*="borderRadius:50%"],
+.security-scope [style*="border-radius:50%"] {
+  /* 원형 아이콘은 유지 (체크박스 등 의도적 사용) */
+}
+
+/* 배지 / pill — sharp하게 */
+.security-scope [style*="padding:2px 8px"][style*="borderRadius:4"],
+.security-scope [style*="padding:3px 8px"][style*="borderRadius:4"] {
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0.02em;
+}
+
+/* 큰 버튼(width:100%인 + 부서 추가) — 폭은 유지하되 키 낮춤 */
+.security-scope button[style*="width:\"100%\""],
+.security-scope button[style*="width: \"100%\""],
+.security-scope button[style*="width:100%"],
+.security-scope button[style*="width: 100%"] {
+  padding: 6px 10px !important;
+}
+
+/* 코드/모노 폰트 (IP 등) */
+.security-scope code,
+.security-scope [style*="fontFamily:\"Menlo"],
+.security-scope [style*="fontFamily:\"Consolas"] {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Consolas, monospace !important;
+  font-size: 11.5px !important;
+}
+
+/* 상단 큰 헤더 영역 (PageGate 등 30px+) 축소 */
+.security-scope [style*="fontSize:28"],
+.security-scope [style*="font-size:28"] {
+  font-size: 18px !important;
+}
+.security-scope [style*="fontSize:32"],
+.security-scope [style*="font-size:32"] {
+  font-size: 20px !important;
+}
+.security-scope [style*="fontSize:36"],
+.security-scope [style*="font-size:36"] {
+  font-size: 22px !important;
+}
+
+/* gap 축소 - SSK는 16~20px, itops는 8~10px */
+.security-scope [style*="gap:16"]:not([style*="gap:160"]),
+.security-scope [style*="gap: 16"]:not([style*="gap: 160"]) {
+  gap: 10px !important;
+}
+.security-scope [style*="gap:18"]:not([style*="gap:180"]),
+.security-scope [style*="gap: 18"]:not([style*="gap: 180"]) {
+  gap: 10px !important;
+}
+.security-scope [style*="gap:20"]:not([style*="gap:200"]),
+.security-scope [style*="gap: 20"]:not([style*="gap: 200"]) {
+  gap: 12px !important;
+}
+.security-scope [style*="gap:24"]:not([style*="gap:240"]),
+.security-scope [style*="gap: 24"]:not([style*="gap: 240"]) {
+  gap: 12px !important;
+}
+
+/* SSK lineHeight 1.8 → 1.5 (정보 밀도 향상) */
+.security-scope [style*="lineHeight:1.8"],
+.security-scope [style*="line-height:1.8"] {
+  line-height: 1.5 !important;
+}
+
+/* margin bottom 큼직한 값 축소 */
+.security-scope [style*="marginBottom:18"],
+.security-scope [style*="margin-bottom:18"] {
+  margin-bottom: 10px !important;
+}
+.security-scope [style*="marginBottom:20"]:not([style*="marginBottom:200"]),
+.security-scope [style*="margin-bottom:20"]:not([style*="margin-bottom:200"]) {
+  margin-bottom: 12px !important;
+}
+.security-scope [style*="marginBottom:24"],
+.security-scope [style*="margin-bottom:24"] {
+  margin-bottom: 14px !important;
+}
+
+
+
+/* ============================================================
+   정보보호 절제된 톤 - 화려한 색 배경 박스 무력화
+   본부장님 지적: "취약점관리/점검이력 너무 화려해. 정보보호 페이지답게 절제 있게"
+   
+   원칙:
+   - 컬러는 좌측 border / 작은 텍스트 강조에만 사용
+   - 배경은 무채색 surface로 통일
+   - 좌측 3px brand bar 패턴으로 시각 위계 표현
+   ============================================================ */
+
+/* 컬러 배경 박스 → 무채색으로 전환 (보더만 살리거나 좌측 bar로) */
+.security-scope [style*="rgba(37,99,235,.0"],
+.security-scope [style*="rgba(37, 99, 235, 0.0"],
+.security-scope [style*="rgba(96,165,250,.0"],
+.security-scope [style*="rgba(96, 165, 250, 0.0"],
+.security-scope [style*="rgba(192,132,252,.0"],
+.security-scope [style*="rgba(192,132,252,.1"],
+.security-scope [style*="rgba(168,85,247,.0"],
+.security-scope [style*="rgba(168,85,247,.1"] {
+  background: var(--bg-card2) !important;
+}
+
+/* 빨강(위험)/주황(경고)/초록(완료) 약한 톤 → 무채색 + 좌측 컬러 bar 효과만 */
+.security-scope [style*="rgba(248,113,113,.0"],
+.security-scope [style*="rgba(248,113,113,.1"]:not([style*="border"]),
+.security-scope [style*="rgba(220,38,38,.0"],
+.security-scope [style*="rgba(220,38,38,.1"]:not([style*="border"]) {
+  background: var(--bg-card2) !important;
+}
+
+.security-scope [style*="rgba(74,222,128,.0"],
+.security-scope [style*="rgba(74,222,128,.1"]:not([style*="border"]),
+.security-scope [style*="rgba(22,163,74,.0"],
+.security-scope [style*="rgba(22,163,74,.1"]:not([style*="border"]) {
+  background: var(--bg-card2) !important;
+}
+
+.security-scope [style*="rgba(251,191,36,.0"],
+.security-scope [style*="rgba(251,191,36,.1"]:not([style*="border"]),
+.security-scope [style*="rgba(234,179,8,.0"],
+.security-scope [style*="rgba(234,179,8,.1"]:not([style*="border"]) {
+  background: var(--bg-card2) !important;
+}
+
+/* 컬러 보더는 1px → 가늘게, 거의 무채색에 가깝게 */
+.security-scope [style*="border:\"1px solid rgba(37,99,235"],
+.security-scope [style*="border:\"1px solid rgba(96,165,250"],
+.security-scope [style*="border:\"1px solid rgba(192,132,252"] {
+  border: 1px solid var(--bdr) !important;
+}
+
+/* 컬러 텍스트는 유지 (빨강 위험, 노랑 경고는 의미 있음) — 단, 배경 노이즈 제거됐으니 가독성 OK */
+
+/* 큰 그림자 제거 (엠보싱 느낌) */
+.security-scope [style*="boxShadow:\"0 8px 24px"],
+.security-scope [style*="box-shadow:\"0 8px 24px"],
+.security-scope [style*="boxShadow:\"0 0 14px"],
+.security-scope [style*="box-shadow:\"0 0 14px"],
+.security-scope [style*="boxShadow:\"0 0 10px"],
+.security-scope [style*="box-shadow:\"0 0 10px"] {
+  box-shadow: 0 1px 2px rgba(0,0,0,0.04) !important;
+}
+
+/* 깜박임 / 글로우 제거 (정보보호답지 않은 화려함) */
+.security-scope [style*="boxShadow:blink"],
+.security-scope [style*="box-shadow:blink"] {
+  box-shadow: none !important;
+}
+
+/* hover 시 다른 색으로 바뀌는 인라인 onMouseEnter 효과 — 무채색으로 통일은 어렵지만 
+   border-radius 작게라도 만들어서 단정함 강화 */
+.security-scope button[style*="borderRadius:5"]:hover,
+.security-scope button[style*="borderRadius: 5"]:hover {
+  border-radius: 4px !important;
+}
+
+/* ⚠/💡/✅ 이모지 살짝 작게 (절제) */
+.security-scope [style*="fontSize:18"]:has(+ span),
+.security-scope [style*="fontSize:20"]:has(+ span) {
+  /* 이모지 옆 텍스트가 있는 경우만 - 작동 안 할 수도 */
+}
