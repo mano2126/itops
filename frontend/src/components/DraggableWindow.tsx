@@ -7,22 +7,35 @@
  *  3. 우상단 폰트 슬라이더 (10~16px)
  *  4. 위치/크기/폰트 localStorage 영구 저장 (storageKey별로)
  *  5. 검색 입력 + [모두 펼침/접기] 툴바 (선택적)
+ *  6. v3.24.5e - 두 번째 검색창 + zIndex 옵션 + 백드롭 옵션
  *
- * 사용 예:
+ * 사용 예 (검색창 1개):
  *   <DraggableWindow
  *     storageKey="hierarchy1"
  *     title="디버그 계층 I"
- *     subtitle="테이블 중심"
- *     icon={ListTree}
- *     onClose={onClose}
  *     showSearch
  *     searchPlaceholder="..."
  *     onSearchChange={setSearch}
- *     onExpandAll={expandAll}
- *     onCollapseAll={collapseAll}
  *   >
  *     {(fontSize, search) => <YourContent ... />}
  *   </DraggableWindow>
+ *
+ * 사용 예 (검색창 2개 - 트리 70% + 마커 30%):
+ *   <DraggableWindow
+ *     showSearch
+ *     searchPlaceholder="트리 검색..."
+ *     onSearchChange={setTreeSearch}
+ *     showSearch2
+ *     searchPlaceholder2="마커 검색 (####, @@@@)"
+ *     onSearch2Change={setMarkerSearch}
+ *     search2Loading={markerLoading}
+ *     search2AccentColor="rgb(245 158 11)"
+ *   >
+ *     {(fontSize, search1, accent, main, search2) => <YourContent ... />}
+ *   </DraggableWindow>
+ *
+ * 사용 예 (백드롭 없음 - 작은 플로팅 창):
+ *   <DraggableWindow noBackdrop zIndex={60} ...>
  */
 import { useState, useEffect, useRef, useCallback, ReactNode } from "react";
 import {
@@ -46,12 +59,31 @@ interface Props {
   onBack?: () => void;
   canGoBack?: boolean;
   
+  // v3.24.5e - 두 번째 검색창 (옵셔널) - 마커 검색용
+  showSearch2?: boolean;
+  searchPlaceholder2?: string;
+  onSearch2Change?: (q: string) => void;
+  search2Icon?: React.ComponentType<{ size?: number; className?: string }>;
+  search2Loading?: boolean;
+  search2AccentColor?: string;
+  
+  // v3.24.5e - z-index 커스터마이즈 (마커 결과창은 본창보다 위)
+  zIndex?: number;
+  // v3.24.5e - 백드롭 표시 여부 (작은 플로팅 창에선 끔)
+  noBackdrop?: boolean;
+  
   // 디폴트 크기/위치
   defaultWidth?: number;
   defaultHeight?: number;
   
-  // 본문 - fontSize/search/accentColor를 받아 자식 렌더 (accentColor는 v3.14 추가, 옵셔널)
-  children: (fontSize: number, search: string, accentColor?: string, mainColor?: string) => ReactNode;
+  // 본문 - fontSize/search/accentColor/mainColor/search2를 받아 자식 렌더
+  children: (
+    fontSize: number,
+    search: string,
+    accentColor?: string,
+    mainColor?: string,
+    search2?: string
+  ) => ReactNode;
 }
 
 export default function DraggableWindow({
@@ -59,16 +91,19 @@ export default function DraggableWindow({
   showSearch = false, searchPlaceholder = "검색...",
   onSearchChange, onExpandAll, onCollapseAll,
   onBack, canGoBack = false,
+  showSearch2 = false, searchPlaceholder2 = "마커 검색...",
+  onSearch2Change, search2Icon: Search2Icon,
+  search2Loading = false, search2AccentColor,
+  zIndex = 50, noBackdrop = false,
   defaultWidth = 1100, defaultHeight = 720,
   children,
 }: Props) {
   const KEY_FONT = `${storageKey}.fontSize`;
   const KEY_POS = `${storageKey}.pos`;
   const KEY_SIZE = `${storageKey}.size`;
-  const KEY_THEME = `${storageKey}.theme`;  // v3.14
-  const KEY_THEME_AREA = `${storageKey}.theme_area`;  // v3.15 - outline/main
+  const KEY_THEME = `${storageKey}.theme`;
+  const KEY_THEME_AREA = `${storageKey}.theme_area`;
   
-  // v3.14 - 테마 컬러 (디버그에 적합한 4가지)
   const THEMES = [
     { key: "teal",   label: "청록",   color: "rgb(13 148 136)",  hint: "기본" },
     { key: "blue",   label: "블루",   color: "rgb(37 99 235)",   hint: "차분" },
@@ -76,12 +111,11 @@ export default function DraggableWindow({
     { key: "slate",  label: "슬레이트", color: "rgb(71 85 105)", hint: "중립" },
   ];
   
-  // v3.15 - 색상 적용 영역
   const AREAS = [
     { key: "outline", label: "테두리" },
     { key: "main",    label: "메인창" },
   ];
-  const DEFAULT_THEMES = { outline: "teal", main: "teal" };  // 초기화 시 기본값
+  const DEFAULT_THEMES = { outline: "teal", main: "teal" };
   
   const [themeArea, setThemeArea] = useState<"outline" | "main">(() => {
     try {
@@ -93,13 +127,11 @@ export default function DraggableWindow({
     try { localStorage.setItem(KEY_THEME_AREA, themeArea); } catch {}
   }, [KEY_THEME_AREA, themeArea]);
   
-  // outline / main 각각의 themeKey
   const [themeMap, setThemeMap] = useState<Record<string, string>>(() => {
     try {
       const saved = localStorage.getItem(KEY_THEME + "_map");
       if (saved) return { ...DEFAULT_THEMES, ...JSON.parse(saved) };
     } catch {}
-    // 마이그레이션: 옛 단일 키
     try {
       const old = localStorage.getItem(KEY_THEME);
       if (old) return { outline: old, main: old };
@@ -119,7 +151,6 @@ export default function DraggableWindow({
   
   const outlineColor = (THEMES.find(t => t.key === themeMap.outline) || THEMES[0]).color;
   const mainColor = (THEMES.find(t => t.key === themeMap.main) || THEMES[0]).color;
-  // 하위 호환 - children에 outline 색을 기본으로 보냄 (기존 accentColor 자리)
   const accentColor = outlineColor;
   
   const [themePickerOpen, setThemePickerOpen] = useState(false);
@@ -170,8 +201,8 @@ export default function DraggableWindow({
         const s = JSON.parse(saved);
         if (typeof s.w === "number" && typeof s.h === "number") {
           return {
-            w: Math.max(560, Math.min(window.innerWidth - 40, s.w)),
-            h: Math.max(320, Math.min(window.innerHeight - 40, s.h)),
+            w: Math.max(360, Math.min(window.innerWidth - 40, s.w)),
+            h: Math.max(240, Math.min(window.innerHeight - 40, s.h)),
           };
         }
       }
@@ -185,9 +216,13 @@ export default function DraggableWindow({
     try { localStorage.setItem(KEY_SIZE, JSON.stringify(size)); } catch {}
   }, [KEY_SIZE, size]);
   
-  // 검색
+  // 검색1
   const [search, setSearch] = useState("");
   useEffect(() => { onSearchChange?.(search); }, [search, onSearchChange]);
+  
+  // v3.24.5e - 검색2 (마커)
+  const [search2, setSearch2] = useState("");
+  useEffect(() => { onSearch2Change?.(search2); }, [search2, onSearch2Change]);
   
   // 드래그 / 리사이즈 핸들러
   const draggingRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -221,8 +256,8 @@ export default function DraggableWindow({
       } else if (resizingRef.current) {
         const r = resizingRef.current;
         setSize({
-          w: Math.max(560, Math.min(window.innerWidth - 40, r.origW + e.clientX - r.startX)),
-          h: Math.max(320, Math.min(window.innerHeight - 40, r.origH + e.clientY - r.startY)),
+          w: Math.max(360, Math.min(window.innerWidth - 40, r.origW + e.clientX - r.startX)),
+          h: Math.max(240, Math.min(window.innerHeight - 40, r.origH + e.clientY - r.startY)),
         });
       }
     }
@@ -239,9 +274,11 @@ export default function DraggableWindow({
   }, []);
   
   return (
-    <div className="fixed inset-0 z-50 pointer-events-none">
-      {/* v3.14 - backdrop 클릭으로 닫힘 제거 (실수로 닫는 것 방지). X 버튼으로만 닫힘. */}
-      <div className="absolute inset-0 bg-black/30 pointer-events-auto" />
+    <div className="fixed inset-0 pointer-events-none" style={{ zIndex }}>
+      {/* v3.14 - backdrop 클릭으로 닫힘 제거 / v3.24.5e - noBackdrop 옵션 */}
+      {!noBackdrop && (
+        <div className="absolute inset-0 bg-black/30 pointer-events-auto" />
+      )}
       
       <div
         className="absolute card overflow-hidden pointer-events-auto flex flex-col"
@@ -292,10 +329,8 @@ export default function DraggableWindow({
               </span>
             </div>
             
-            {/* v3.14/v3.15 - 테마 컬러 (영역별 + 초기화) */}
             <div className="relative flex items-center gap-1 px-2 py-1 rounded border border-border bg-surface">
               <Palette size={10} className="text-muted shrink-0" />
-              {/* 영역 셀렉트 */}
               <select
                 value={themeArea}
                 onChange={e => setThemeArea(e.target.value as "outline" | "main")}
@@ -306,7 +341,6 @@ export default function DraggableWindow({
                   <option key={a.key} value={a.key}>{a.label}</option>
                 ))}
               </select>
-              {/* 현재 영역의 색상 picker */}
               <button
                 onClick={() => setThemePickerOpen(o => !o)}
                 className="flex items-center gap-1 hover:bg-surface2 px-1 py-0.5 rounded transition-colors"
@@ -314,7 +348,6 @@ export default function DraggableWindow({
                 <span className="rounded-sm border border-border/50"
                   style={{ width: 12, height: 12, background: themeArea === "outline" ? outlineColor : mainColor }} />
               </button>
-              {/* 초기화 */}
               <button
                 onClick={resetThemes}
                 className="text-[9px] text-muted hover:text-text px-1 py-0.5 rounded hover:bg-surface2 transition-colors"
@@ -358,26 +391,71 @@ export default function DraggableWindow({
           </div>
         </div>
         
-        {/* 툴바 - 검색 + 펼침/접기 (옵션) */}
-        {showSearch && (
+        {/* 툴바 - 검색1 + (옵션) 검색2 + 펼침/접기 */}
+        {(showSearch || showSearch2) && (
           <div className="px-3 py-2 border-b border-border flex items-center gap-2 bg-surface">
-            <div className="flex-1 relative">
-              <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
-              <input
-                type="text"
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                placeholder={searchPlaceholder}
-                className="input w-full pl-8 pr-8"
-                style={{ fontSize: `${fontSize}px`, height: fontSize + 18 }}
-              />
-              {search && (
-                <button onClick={() => setSearch("")}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-text">
-                  <X size={12} />
-                </button>
-              )}
-            </div>
+            {/* 검색1 - 트리 검색 (70%) */}
+            {showSearch && (
+              <div className="relative" style={{ flex: showSearch2 ? "0 0 70%" : "1 1 100%" }}>
+                <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder={searchPlaceholder}
+                  className="input w-full pl-8 pr-8"
+                  style={{ fontSize: `${fontSize}px`, height: fontSize + 18 }}
+                />
+                {search && (
+                  <button onClick={() => setSearch("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-text">
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            )}
+            
+            {/* v3.24.5e - 검색2 - 마커 검색 (30%) */}
+            {showSearch2 && (
+              <div className="relative" style={{ flex: showSearch ? "0 0 calc(30% - 8px)" : "1 1 100%" }}>
+                {Search2Icon ? (
+                  <Search2Icon size={12}
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2"
+                    style={{ color: search2AccentColor || "rgb(245 158 11)" } as any} />
+                ) : (
+                  <Search size={12}
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2"
+                    style={{ color: search2AccentColor || "rgb(245 158 11)" } as any} />
+                )}
+                <input
+                  type="text"
+                  value={search2}
+                  onChange={e => setSearch2(e.target.value)}
+                  placeholder={searchPlaceholder2}
+                  className="input w-full pl-8 pr-8"
+                  style={{
+                    fontSize: `${fontSize}px`,
+                    height: fontSize + 18,
+                    borderColor: search2 ? (search2AccentColor || "rgb(245 158 11)") : undefined,
+                  }}
+                />
+                {search2Loading ? (
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2">
+                    <span className="inline-block w-3 h-3 border-2 rounded-full animate-spin"
+                      style={{
+                        borderColor: search2AccentColor || "rgb(245 158 11)",
+                        borderTopColor: "transparent",
+                      } as any} />
+                  </span>
+                ) : search2 ? (
+                  <button onClick={() => setSearch2("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-text">
+                    <X size={12} />
+                  </button>
+                ) : null}
+              </div>
+            )}
+            
             {onExpandAll && (
               <button onClick={onExpandAll} className="btn-ghost flex items-center gap-1"
                 style={{ fontSize: fontSize - 1 }} title="모두 펼침 (포커스된 패널 기준)">
@@ -401,9 +479,9 @@ export default function DraggableWindow({
           </div>
         )}
 
-        {/* 본문 - children에 fontSize/search/accentColor 전달 */}
+        {/* 본문 */}
         <div className="flex-1 overflow-y-auto" style={{ fontSize: `${fontSize}px` }}>
-          {children(fontSize, search, accentColor, mainColor)}
+          {children(fontSize, search, accentColor, mainColor, search2)}
         </div>
         
         {/* 리사이즈 핸들 */}

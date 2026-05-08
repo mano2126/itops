@@ -43,11 +43,13 @@ import DataModelList from "./pages/dev/DataModelList";
 import DataModelImport from "./pages/dev/DataModelImport";
 import DebugWorkspace from "./pages/dev/DebugWorkspace";
 import DebugDictionary from "./pages/dev/DebugDictionary";
+import AdvisorWorkspace from "./pages/dev/AdvisorWorkspace";  // v3.25.0
 
 // 관리
 import AuditLog from "./pages/admin/AuditLog";
 import UserManagement from "./pages/admin/UserManagement";
 import SystemLogs from "./pages/admin/SystemLogs";
+import SystemSettings from "./pages/admin/SystemSettings";  // v3.25.0
 
 function RequireAuth({ children }: { children: JSX.Element }) {
   const user = useApp((s) => s.user);
@@ -118,11 +120,15 @@ export default function App() {
         <Route path="dev/data-models" element={<Navigate to="/dev/data-models/list" replace />} />
         <Route path="dev/data-models/list" element={<DataModelList />} />
         <Route path="dev/data-models/import" element={<DataModelImport />} />
+        {/* v3.25.0 - AI 분석 워크스페이스 */}
+        <Route path="dev/advisor/:fileId" element={<AdvisorWorkspace />} />
 
         {/* ──────── 관리자 ──────── */}
         <Route path="admin/users" element={<UserManagement />} />
         <Route path="admin/audit" element={<AuditLog />} />
         <Route path="admin/logs" element={<SystemLogs />} />
+        {/* v3.25.0 - 시스템 설정 */}
+        <Route path="admin/system-settings" element={<SystemSettings />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/" replace />} />

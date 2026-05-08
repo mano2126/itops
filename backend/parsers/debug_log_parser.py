@@ -89,6 +89,100 @@ SQL_KEYWORDS = {
 # Oracle ORA 에러
 ORA_RE = re.compile(r'ORA-(\d{5}):\s*((?:\\"|[^\n\r])+?)(?:\\\\n|\\n|"\s*,|$)', re.MULTILINE)
 
+# v3.25.5 - (E) 행 Java/비즈니스 Exception 패턴
+# devonenterprise.ext.core.exception.LBizException:[BCSL000681]제휴대출 금리산출 중 오류
+# com.foo.MyException:[CODE]message
+# java.lang.NullPointerException
+LBIZ_EX_RE = re.compile(
+    r'((?:[a-z][\w]*\.){2,}[A-Z][\w]*(?:Exception|Error))'  # FQDN.Exception 패턴
+    r'(?::\[(\w+)\])?'                                       # :[CODE] (optional)
+    r'(.{0,500}?)(?:\n|\r|\t at |$)',                        # message
+    re.MULTILINE | re.DOTALL
+)
+
+# Caused by 체인
+CAUSED_BY_EX_RE = re.compile(
+    r'Caused by:\s*((?:[a-z][\w]*\.){2,}[A-Z][\w]*(?:Exception|Error))'
+    r'(?::\[(\w+)\])?'
+    r'(.{0,300}?)(?:\n|\r|$)',
+    re.MULTILINE
+)
+
+# Skip 처리 - 비즈니스 의도 (info 등급)
+SKIP_EX_RE = re.compile(
+    r'(?:업무적인 요건|의도된).*?Exception\s*Skip\s*처리'
+)
+
+# v3.25.5 - stack trace 라인 판정 (Exception 본문이 아닌 stack)
+# Java stack: "\tat com.foo.Bar.method(Bar.java:123)"
+# 또는 라인 시작에 공백 + "at " 으로 시작
+STACK_TRACE_RE = re.compile(r'^\s*(?:\\t)?at\s+\w', re.IGNORECASE)
+
+def _is_stack_trace_line(content: str) -> bool:
+    """라인 본문이 stack trace인지 판정. 진짜 Exception 발생 라인만 잡고, 
+    stack trace 라인은 별도 Exception으로 잡지 않기 위함."""
+    if not content:
+        return False
+    # 라인 시작이 "\tat" 또는 공백 + "at"
+    stripped = content.lstrip()
+    if stripped.startswith("at ") or stripped.startswith("\\tat ") or stripped.startswith("\tat "):
+        return True
+    # 또는 " at " 패턴이 라인 앞쪽에 있고 그 앞이 공백/탭만
+    if STACK_TRACE_RE.match(content):
+        return True
+    return False
+
+# v3.25.5 - 비즈니스 코드 → severity / category 매핑
+# devonenterprise / 캐피탈사 환경 특화: BC* = 비즈니스 검증, BCSL = 대출 도메인 등
+def _classify_biz_exception(ex_class: str, ex_code: Optional[str], ex_msg: str):
+    """LBizException 분류 → (severity, category, diagnosis, suggestion).
+    
+    환경 (devonenterprise + 캐피탈사):
+      LBizException: 비즈니스 검증 또는 비즈니스 처리 실패
+      코드 prefix:
+        BC*  : 비즈니스 검증 (입력 데이터 / 마스터 정합성)
+        BCSL : 대출 도메인 실패
+        BCUS : 고객 / 사용자 검증
+      그 외 Java Exception: 시스템 오류
+    """
+    short = ex_class.split(".")[-1]
+    
+    # Skip 처리는 호출 전에 이미 분기됨 - 여기 안 옴
+    
+    # LBizException 류 - 비즈니스
+    if "BizException" in short or "ValidationException" in short:
+        # 코드별 분류
+        if ex_code and ex_code.upper().startswith(("BCSL", "BCBR", "BCLO")):
+            cat = "BIZ_LOAN"
+            diag = f"{short} 발생: {ex_code} (대출 도메인 비즈니스 오류)"
+            sugg = "1) 입력 데이터 검증 2) 마스터 정합성 확인 3) Caused by 체인 분석"
+        elif ex_code and ex_code.upper().startswith(("BCUS", "BCCM")):
+            cat = "BIZ_CUSTOMER"
+            diag = f"{short} 발생: {ex_code} (고객/공통 비즈니스 검증 실패)"
+            sugg = "1) 입력값 (주민번호/사업자번호 등) 형식 확인 2) 고객 마스터 존재 여부 확인"
+        else:
+            cat = "BIZ_VALIDATION"
+            diag = f"{short} 발생: {ex_code or '(코드 없음)'} - 비즈니스 검증 실패"
+            sugg = "1) 비즈니스 룰 위반 여부 확인 2) 입력 데이터 정합성 검증"
+        return ("ERROR", cat, diag, sugg)
+    
+    # NullPointer / IllegalArgument / ClassCast 등 - 시스템
+    if any(p in short for p in ("NullPointer", "IllegalArgument", "ClassCast", "ArrayIndex")):
+        return ("CRITICAL", "JAVA_RUNTIME",
+                f"{short} 발생: 시스템 오류",
+                "1) 입력값 null 체크 누락 2) 타입 캐스팅 안전성 점검 3) stack trace 분석")
+    
+    # SQLException
+    if "SQLException" in short or "DataAccessException" in short:
+        return ("CRITICAL", "SQL_EXCEPTION",
+                f"{short} 발생: DB 접근 오류",
+                "1) DB 제약 조건 / 인덱스 / 락 점검 2) 트랜잭션 경계 확인")
+    
+    # 그 외 일반 Exception
+    return ("ERROR", "JAVA_EXCEPTION",
+            f"{short} 발생",
+            "스택트레이스 확인 후 해당 코드 검토")
+
 # Java FQDN.java(.method)?:line
 JAVA_RE = re.compile(
     r'(?:\[)?([A-Z][A-Za-z0-9]+\.java)(?:[.:]([A-Za-z][\w$]*))?(?::(\d+))?(?:\])?'
@@ -790,6 +884,96 @@ def _extract_artifacts(full_line: str, content: str, line_no: int, time_: str, m
                 "java_file": jfile, "java_method": jmethod, "java_line": jline_no,
             })
             extracted = True
+    
+    # v3.25.5 - (E) 레벨 행의 본문 Exception 패턴 추출
+    # 이전 버그: ORA-가 아닌 LBizException, 일반 Java Exception이 (E) 행 본문에 있어도 안 잡힘
+    # 처리:
+    #   1) Skip 처리 메시지 → INFO 등급으로 별도 기록
+    #   2) FQDN.Exception:[CODE]message 패턴 → ERROR/CRITICAL 등급 (코드 기반 분류)
+    #   3) Caused by 체인 → 마지막 에러에 첨부
+    if level == "E":
+        # 이미 ORA / prt_msg_epl 으로 잡혔으면 중복 방지 위해 한번 더 검사
+        already_captured_lines = {e.get("line_no") for e in errors[-3:] if e.get("line_no")}
+        already_at_this_line = line_no in already_captured_lines
+        
+        # 1) Skip 처리 - INFO 등급 (의도된 비즈니스 처리)
+        skip_match = SKIP_EX_RE.search(content)
+        if skip_match and not already_at_this_line:
+            if len(errors) < max_errors:
+                errors.append({
+                    "error_type": "JAVA_EXCEPTION",
+                    "error_code": None,
+                    "error_message": content.strip()[:1000],
+                    "line_no": line_no,
+                    "timestamp": f"{time_}[{ms}]",
+                    "guid": guid,
+                    "service_id": srvc,
+                    "related_table": None, "related_column": None,
+                    "severity": "INFO",
+                    "category": "EXCEPTION_SKIPPED",
+                    "rule_diagnosis": "비즈니스 의도된 Exception Skip 처리 (정상 흐름)",
+                    "rule_suggestion": "정상 처리됨. catch 블록의 의도성만 확인 (코드 리뷰)",
+                    "java_file": None, "java_method": None, "java_line": None,
+                })
+                extracted = True
+        
+        # 2) Skip 처리 아닐 때만 LBizException / 일반 Exception 본문 매칭
+        #    단, stack trace 라인 (\tat ... 또는 ' at ' 로 시작)은 별도 Exception 아님 - 제외
+        elif not already_at_this_line and not _is_stack_trace_line(content):
+            for ex_match in LBIZ_EX_RE.finditer(content):
+                if len(errors) >= max_errors:
+                    break
+                ex_class = ex_match.group(1)
+                ex_code = ex_match.group(2)        # [CODE]가 있으면, 없으면 None
+                ex_msg = (ex_match.group(3) or "").strip()
+                
+                # ORA-는 위에서 이미 처리됨 (중복 방지)
+                if "ORA-" in ex_msg:
+                    continue
+                
+                sev, cat, diag, sugg = _classify_biz_exception(ex_class, ex_code, ex_msg)
+                
+                # 메시지 조립 (FQDN + 코드 + 본문)
+                full_msg = ex_class
+                if ex_code:
+                    full_msg += f":[{ex_code}]"
+                if ex_msg:
+                    full_msg += ex_msg
+                
+                errors.append({
+                    "error_type": "JAVA_EXCEPTION",
+                    "error_code": ex_code,           # BCSL000681 등
+                    "error_message": full_msg[:1000],
+                    "line_no": line_no,
+                    "timestamp": f"{time_}[{ms}]",
+                    "guid": guid,
+                    "service_id": srvc,
+                    "related_table": None, "related_column": None,
+                    "severity": sev,
+                    "category": cat,
+                    "rule_diagnosis": diag,
+                    "rule_suggestion": sugg,
+                    "java_file": None, "java_method": None, "java_line": None,
+                })
+                extracted = True
+                # 한 라인에 여러 Exception이 잡히면 첫 번째만 (대부분 한 라인 = 한 Exception)
+                break
+        
+        # 3) Caused by - 직전 에러에 첨부 (별도 finding 안 만듦)
+        for cb_match in CAUSED_BY_EX_RE.finditer(content):
+            if errors and errors[-1].get("service_id") == srvc:
+                cb_class = cb_match.group(1)
+                cb_code = cb_match.group(2)
+                cb_msg = (cb_match.group(3) or "").strip()
+                cb_text = f"\nCaused by: {cb_class}"
+                if cb_code:
+                    cb_text += f":[{cb_code}]"
+                if cb_msg:
+                    cb_text += cb_msg
+                existing = errors[-1].get("error_message", "")
+                errors[-1]["error_message"] = (existing + cb_text)[:2000]
+                extracted = True
+            break  # 첫 번째 Caused by만
     
     return extracted
 

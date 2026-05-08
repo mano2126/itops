@@ -20,6 +20,7 @@ from datetime import date, datetime
 from collections import defaultdict
 from typing import Optional, List
 from fastapi import APIRouter, Depends, Query, HTTPException, UploadFile, File, Form, BackgroundTasks
+from pydantic import BaseModel  # v3.25.6 - batch delete 요청 본문
 from sqlalchemy import or_, func, distinct
 from sqlalchemy.orm import Session
 
@@ -36,7 +37,7 @@ from parsers.debug_log_parser import parse_debug_log, ORA_CATALOG
 router = APIRouter(prefix="/api/debug-logs", tags=["debug-logs"])
 
 # v3.18 - 분석 캐시 버전. 알고리즘 변경 시 bump → 기존 캐시 자동 무효화
-_CACHE_VERSION = "3.18"
+_CACHE_VERSION = "3.24.5"
 
 # v3.20 - 파일 상세(헤더+counts+guids) 응답 메모리 캐시 (60초 TTL)
 # 키: f"detail:{file_id}:{user_id}" → (timestamp, response_dict)
@@ -1191,6 +1192,72 @@ def delete_file(
     return {"ok": True}
 
 
+# v3.25.6 - 일괄 삭제 (다중 선택 + 선택 삭제)
+# 본부장님 환경 100MB+ 압축 파일 N개 정리 시 1건씩 직렬 호출은 너무 느림.
+# 한 번의 API 호출 + 트랜잭션으로 묶어 처리.
+class BatchDeleteRequest(BaseModel):
+    file_ids: List[int]
+
+
+@router.post("/batch-delete")
+def batch_delete_files(
+    body: BatchDeleteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """파일 여러 개 일괄 삭제.
+    
+    - 권한 없는 파일은 skip (skipped_count로 반환)
+    - 디스크 파일 + DB row + cascade(errors/queries/etc) 모두 삭제
+    - 트랜잭션 1번 (rollback 시 전체 원복)
+    """
+    if not body.file_ids:
+        return {"ok": True, "deleted_count": 0, "skipped_count": 0,
+                "deleted_ids": [], "skipped_ids": []}
+    
+    deleted_ids: List[int] = []
+    skipped_ids: List[int] = []
+    
+    # 권한 + 존재 검사 (한 번에)
+    files = db.query(DebugLogFile).filter(
+        DebugLogFile.id.in_(body.file_ids)
+    ).all()
+    files_by_id = {f.id: f for f in files}
+    
+    is_admin = (current_user.role or "").upper() == "ADMIN"
+    
+    for fid in body.file_ids:
+        f = files_by_id.get(fid)
+        if not f:
+            skipped_ids.append(fid)  # 존재 안 함
+            continue
+        # 권한 체크: 본인 또는 admin
+        if not is_admin and f.uploaded_by != current_user.user_id:
+            skipped_ids.append(fid)
+            continue
+        # 디스크 파일 삭제 시도 (실패해도 DB는 삭제)
+        if f.file_path and os.path.exists(f.file_path):
+            try:
+                os.unlink(f.file_path)
+            except Exception as e:
+                print(f"[batch-delete] 디스크 파일 삭제 실패 {f.file_path}: {e}")
+        db.delete(f)  # cascade 로 errors/queries/etc 자동 삭제
+        deleted_ids.append(fid)
+    
+    db.commit()
+    
+    print(f"[batch-delete] user={current_user.user_id} "
+          f"deleted={len(deleted_ids)}, skipped={len(skipped_ids)}")
+    
+    return {
+        "ok": True,
+        "deleted_count": len(deleted_ids),
+        "skipped_count": len(skipped_ids),
+        "deleted_ids": deleted_ids,
+        "skipped_ids": skipped_ids,
+    }
+
+
 # ============================================================
 # v0.84 - 쿼리 목록 (실행 순서대로)
 # ============================================================
@@ -1510,160 +1577,298 @@ def get_timeline(
 # v3.17 - 마커 검색 (개발자가 #### @@@@ 등 자기 표시로 로그 찍어둔 경우)
 # 컴포넌트(op)별로 매칭 라인 카운트 + 매칭 텍스트 반환
 # ============================================================
+# marker-search - raw file grep (v3.24.5c)
+# DB LIKE 4-table search FAILED for debug markers (####, @@@@)
+# because parser doesn't store raw lines. Switched to file grep.
+# ============================================================
+# marker-search - disk cache for raw file grep (v3.24.5d)
+# 8GB RAM safe: cache extracted text to disk, stream-grep instead of memory
+# ============================================================
 @router.get("/{file_id}/marker-search")
 def search_markers(
     file_id: int,
-    q: str = Query(..., min_length=1, max_length=64, description="검색 마커 (예: ####, @@@@, #DEBUG#)"),
+    q: str = Query(..., description="검색어 (####, @@@@ 등 디버그 마커)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """
-    마커가 포함된 라인을 컴포넌트(op) 단위로 그룹핑.
-    응답:
-    {
-      "query": "####",
-      "total_matches": 23,
-      "groups": [
-        {
-          "seq": 5,
-          "operation_name": "...",
-          "java_class": "...",
-          "domain": "...",
-          "match_count": 4,
-          "matches": [
-            {"line_no": 1234, "snippet": "...####some context...", "kind": "param"},
-            ...
-          ]
-        },
-        ...
-      ]
-    }
+    원본 로그 파일에서 마커 즉석 검색 (디스크 캐시).
+    
+    v3.24.5d - RAM 절약 + 빠른 재검색:
+      - 첫 검색: 압축 해제 + 디코드 → 캐시 파일로 저장
+      - 두 번째부터: 캐시 파일에서 한 줄씩 스트림 grep
+      - 메모리에 240MB 텍스트 안 올림 (8GB RAM 환경 안전)
+    
+    응답 구조: v3.24.5c와 동일
     """
+    file_obj = _check_file_access(file_id, current_user, db)
+    
     import time as _time
+    import os as _os
     _t0 = _time.time()
-    _check_file_access(file_id, current_user, db)
     
-    qstr = f"%{q}%"
+    # 입력 검증
+    q_str = (q or "").strip()
+    if len(q_str) < 2:
+        return {"query": q_str, "total_matches": 0, "groups": []}
     
-    # 모든 텍스트성 컬럼에서 매칭 row 수집 (line_no + snippet + kind)
-    matches = []  # [(line_no, snippet, kind), ...]
+    # 파일 경로 확인
+    file_path = file_obj.file_path
+    if not file_path or not _os.path.exists(file_path):
+        print(f"[/marker-search] file={file_id} q='{q_str}' FAILED: 원본 파일 없음 path={file_path}")
+        return {
+            "query": q_str,
+            "total_matches": 0,
+            "groups": [],
+            "error": "원본 로그 파일이 서버에 없습니다. 재업로드가 필요할 수 있습니다.",
+        }
     
-    # Parameter: name + value
-    params = db.query(DebugLogParameter).filter(
-        DebugLogParameter.file_id == file_id,
-        or_(
-            DebugLogParameter.name.like(qstr),
-            DebugLogParameter.value.like(qstr),
-        ),
-    ).all()
-    for p in params:
-        if not p.line_no: continue
-        text = (p.name or "") + " = " + (p.value or "")
-        matches.append((p.line_no, text[:200], "param"))
+    # ============================================================
+    # 1) 캐시 파일 보장 (없거나 오래되면 빌드)
+    # ============================================================
+    MAX_MATCHES = 1000
+    MAX_SNIPPET = 200
     
-    # Event: detail
-    events = db.query(DebugLogEvent).filter(
-        DebugLogEvent.file_id == file_id,
-        DebugLogEvent.detail.like(qstr),
-    ).all()
-    for ev in events:
-        if not ev.line_no: continue
-        text = f"[{ev.event_type}] {ev.detail or ''}"
-        matches.append((ev.line_no, text[:200], "event"))
+    # 캐시 디렉토리 - file_path 기준 상대경로
+    # file_path 예: D:\project\itops\backend\data\debug_logs\xxx.log.zip
+    # cache_dir:    D:\project\itops\backend\data\marker_cache
+    file_dir = _os.path.dirname(file_path)
+    cache_dir = _os.path.join(_os.path.dirname(file_dir), "marker_cache")
+    cache_path = _os.path.join(cache_dir, f"{file_id}.txt")
     
-    # Query: sql_text + sql_preview
-    queries = db.query(DebugLogQuery).filter(
-        DebugLogQuery.file_id == file_id,
-        or_(
-            DebugLogQuery.sql_text.like(qstr),
-            DebugLogQuery.sql_preview.like(qstr),
-        ),
-    ).all()
-    for qq in queries:
-        if not qq.line_no: continue
-        text = qq.sql_preview or qq.sql_text or ""
-        matches.append((qq.line_no, text[:200], "sql"))
+    cache_built = False
+    cache_build_ms = 0
     
-    # Error: error_message
-    errors = db.query(DebugLogError).filter(
-        DebugLogError.file_id == file_id,
-        DebugLogError.error_message.like(qstr),
-    ).all()
-    for er in errors:
-        if not er.line_no: continue
-        text = f"[{er.error_type}] {er.error_message or ''}"
-        matches.append((er.line_no, text[:200], "error"))
+    try:
+        # 캐시 유효성 검사
+        cache_valid = False
+        if _os.path.exists(cache_path):
+            try:
+                src_mtime = _os.path.getmtime(file_path)
+                cache_mtime = _os.path.getmtime(cache_path)
+                if cache_mtime >= src_mtime:
+                    cache_valid = True
+            except Exception:
+                cache_valid = False
+        
+        # 캐시 빌드 (cache miss 또는 stale)
+        if not cache_valid:
+            _t_build = _time.time()
+            _os.makedirs(cache_dir, exist_ok=True)
+            
+            # 압축 형식 감지 (파서와 동일)
+            fname_lower = file_path.lower()
+            is_gz = fname_lower.endswith(".gz")
+            is_zip = fname_lower.endswith(".zip")
+            
+            if not (is_gz or is_zip):
+                try:
+                    with open(file_path, 'rb') as _f:
+                        magic = _f.read(4)
+                    if magic[:2] == b'\x1f\x8b':
+                        is_gz = True
+                    elif magic[:4] == b'PK\x03\x04':
+                        is_zip = True
+                except Exception:
+                    pass
+            
+            # 압축 해제 → 메모리에 raw bytes
+            if is_gz:
+                import gzip as _gzip
+                with _gzip.open(file_path, 'rb') as f:
+                    raw = f.read()
+            elif is_zip:
+                import zipfile as _zip
+                with _zip.ZipFile(file_path, 'r') as zf:
+                    infos = [i for i in zf.infolist() if not i.is_dir()]
+                    if not infos:
+                        raise ValueError("ZIP 파일이 비어있습니다")
+                    log_files = [i for i in infos if i.filename.lower().endswith('.log')]
+                    txt_files = [i for i in infos if i.filename.lower().endswith('.txt')]
+                    if log_files:
+                        target_info = max(log_files, key=lambda i: i.file_size)
+                    elif txt_files:
+                        target_info = max(txt_files, key=lambda i: i.file_size)
+                    else:
+                        target_info = max(infos, key=lambda i: i.file_size)
+                    with zf.open(target_info.filename) as f:
+                        raw = f.read()
+            else:
+                with open(file_path, 'rb') as f:
+                    raw = f.read()
+            
+            # BOM 제거 + 인코딩 자동 감지
+            if raw.startswith(b'\xef\xbb\xbf'):
+                raw = raw[3:]
+            
+            text = None
+            for enc in ("utf-8", "cp949", "euc-kr"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if text is None:
+                text = raw.decode("utf-8", errors="replace")
+            
+            # 줄바꿈 정규화 (LF만 사용)
+            text = text.replace('\r\n', '\n').replace('\r', '\n')
+            
+            # 디스크에 캐시 저장 (UTF-8, LF, BOM 없음)
+            cache_path_tmp = cache_path + ".tmp"
+            with open(cache_path_tmp, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(text)
+            # atomic rename (있으면 덮어씀)
+            if _os.path.exists(cache_path):
+                _os.remove(cache_path)
+            _os.rename(cache_path_tmp, cache_path)
+            
+            del raw, text  # 메모리 즉시 해제
+            cache_built = True
+            cache_build_ms = (_time.time() - _t_build) * 1000
+    except Exception as e:
+        _t_total = (_time.time() - _t0) * 1000
+        print(f"[/marker-search] file={file_id} q='{q_str}' CACHE_BUILD_FAILED: {type(e).__name__}: {e} | {_t_total:.0f}ms")
+        return {
+            "query": q_str,
+            "total_matches": 0,
+            "groups": [],
+            "error": f"캐시 빌드 실패: {type(e).__name__}",
+        }
     
+    # ============================================================
+    # 2) 캐시 파일 스트림 grep (메모리 안 올림)
+    # ============================================================
+    _t_grep_start = _time.time()
+    matches: list = []
+    total_lines = 0
+    
+    try:
+        with open(cache_path, 'r', encoding='utf-8') as f:
+            for line_no, line in enumerate(f, start=1):
+                total_lines += 1
+                if q_str in line:
+                    snippet = line.rstrip('\n').strip()[:MAX_SNIPPET]
+                    matches.append((line_no, snippet))
+                    if len(matches) >= MAX_MATCHES:
+                        break
+    except Exception as e:
+        _t_total = (_time.time() - _t0) * 1000
+        print(f"[/marker-search] file={file_id} q='{q_str}' GREP_FAILED: {type(e).__name__}: {e} | {_t_total:.0f}ms")
+        return {
+            "query": q_str,
+            "total_matches": 0,
+            "groups": [],
+            "error": f"캐시 grep 실패: {type(e).__name__}",
+        }
+    
+    _t_grep = (_time.time() - _t_grep_start) * 1000
+    
+    # ============================================================
+    # 3) 매칭 0건이면 즉시 반환
+    # ============================================================
     if not matches:
-        return {"query": q, "total_matches": 0, "groups": []}
+        _t_total = (_time.time() - _t0) * 1000
+        cache_str = f" cache_built={cache_build_ms:.0f}ms" if cache_built else " cache=hit"
+        print(f"[/marker-search] file={file_id} q='{q_str}' lines={total_lines} matches=0{cache_str} | grep={_t_grep:.0f}ms total={_t_total:.0f}ms")
+        return {"query": q_str, "total_matches": 0, "groups": []}
     
-    # 라인 정렬
-    matches.sort(key=lambda x: x[0])
-    
-    # ops 가져와서 sweep line으로 owner_seq 매핑 (v3.11 알고리즘 재사용)
+    # ============================================================
+    # 4) sweep-line으로 line_no → owner op 매핑 (기존 알고리즘)
+    # ============================================================
     ops = db.query(DebugLogOperation).filter(
-        DebugLogOperation.file_id == file_id
+        DebugLogOperation.file_id == file_id,
+        DebugLogOperation.start_line.isnot(None),
+        DebugLogOperation.end_line.isnot(None),
     ).order_by(DebugLogOperation.seq).all()
     
-    ops_with_lines = [o for o in ops if o.start_line and o.end_line]
-    ops_by_start = sorted(ops_with_lines, key=lambda x: x.start_line)
-    ops_by_end = sorted(ops_with_lines, key=lambda x: x.end_line)
+    owner_matches: dict = {}
+    orphan_matches: list = []
     
-    groups: dict = {}  # seq -> {op, matches}
-    active_ops: dict = {}
-    si = ei = 0
-    n = len(ops_by_start)
-    
-    for line_no, snippet, kind in matches:
-        # 활성 추가
-        while si < n and ops_by_start[si].start_line <= line_no:
-            o = ops_by_start[si]
-            active_ops[o.seq] = o
-            si += 1
-        # 활성 제거
-        while ei < n and ops_by_end[ei].end_line < line_no:
-            o = ops_by_end[ei]
-            active_ops.pop(o.seq, None)
-            ei += 1
-        if not active_ops: continue
-        # 가장 깊은 op = 직접 소속
-        owner = max(active_ops.values(), key=lambda x: (x.depth or 0))
-        seq = owner.seq
+    if ops:
+        ops_by_start = sorted(ops, key=lambda x: x.start_line)
+        ops_by_end = sorted(ops, key=lambda x: x.end_line)
         
-        if seq not in groups:
-            groups[seq] = {
-                "seq": seq,
-                "operation_name": owner.operation_name,
-                "java_class": owner.java_class,
-                "domain": owner.domain,
-                "depth": owner.depth,
-                "matches": [],
-            }
-        groups[seq]["matches"].append({
-            "line_no": line_no,
-            "snippet": snippet,
-            "kind": kind,
+        active_ops: dict = {}
+        start_idx = 0
+        end_idx = 0
+        n_ops = len(ops_by_start)
+        
+        for line_no, snippet in matches:
+            while start_idx < n_ops and ops_by_start[start_idx].start_line <= line_no:
+                o = ops_by_start[start_idx]
+                active_ops[o.seq] = o
+                start_idx += 1
+            while end_idx < n_ops and ops_by_end[end_idx].end_line < line_no:
+                o = ops_by_end[end_idx]
+                active_ops.pop(o.seq, None)
+                end_idx += 1
+            
+            if not active_ops:
+                orphan_matches.append((line_no, snippet))
+                continue
+            
+            owner = max(active_ops.values(), key=lambda x: (x.depth or 0))
+            owner_matches.setdefault(owner.seq, []).append((line_no, snippet))
+    else:
+        orphan_matches = list(matches)
+    
+    # ============================================================
+    # 5) 응답 조립
+    # ============================================================
+    op_by_seq = {o.seq: o for o in ops}
+    groups = []
+    
+    sorted_seqs = sorted(owner_matches.keys(), key=lambda s: -len(owner_matches[s]))
+    for seq in sorted_seqs:
+        op = op_by_seq.get(seq)
+        if not op:
+            continue
+        op_matches = owner_matches[seq]
+        groups.append({
+            "seq": op.seq,
+            "operation_name": op.operation_name,
+            "java_class": op.java_class,
+            "domain": op.domain,
+            "depth": op.depth,
+            "match_count": len(op_matches),
+            "matches": [
+                {"line_no": ln, "snippet": sn, "kind": "raw"}
+                for ln, sn in op_matches[:30]
+            ],
         })
     
-    # 그룹별 첫 매칭 라인 기준 정렬, 각 그룹은 라인 순서
-    group_list = list(groups.values())
-    for g in group_list:
-        g["match_count"] = len(g["matches"])
-    group_list.sort(key=lambda g: g["matches"][0]["line_no"])
+    if orphan_matches:
+        groups.append({
+            "seq": -1,
+            "operation_name": "(파일 직접 매칭 - op 외)",
+            "java_class": None,
+            "domain": None,
+            "depth": 0,
+            "match_count": len(orphan_matches),
+            "matches": [
+                {"line_no": ln, "snippet": sn, "kind": "raw"}
+                for ln, sn in orphan_matches[:30]
+            ],
+        })
     
-    _t = (_time.time() - _t0) * 1000
-    print(f"[/marker-search] file={file_id} q={q!r} matches={len(matches)} groups={len(group_list)} | {_t:.0f}ms")
+    _t_total = (_time.time() - _t0) * 1000
+    cache_str = f" cache_built={cache_build_ms:.0f}ms" if cache_built else " cache=hit"
+    print(f"[/marker-search] file={file_id} q='{q_str}' lines={total_lines} matches={len(matches)} "
+          f"groups={len(groups)} owner={len(owner_matches)} orphans={len(orphan_matches)}{cache_str} | "
+          f"grep={_t_grep:.0f}ms total={_t_total:.0f}ms")
     
     return {
-        "query": q,
+        "query": q_str,
         "total_matches": len(matches),
-        "groups": group_list,
+        "groups": groups,
     }
 
 
-# ============================================================
-# v0.93 - 비즈니스 오퍼레이션 (계층 III용)
-# ============================================================
+@router.get("/{file_id}/operations")
+# 종료 마커: @router.get("/{file_id}/mindmap")
+# -----------------------------------------------------------
+
 @router.get("/{file_id}/operations")
 def get_operations(
     file_id: int,
@@ -1671,178 +1876,151 @@ def get_operations(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """비즈니스 오퍼레이션 트리 + 관련 SQL/파라미터 룩업."""
+    """비즈니스 오퍼레이션 트리 + 카운트만 반환 (lazy detail).
+    
+    v3.24.5 - 응답 슬림화:
+      - params_in/params_out/json_values/multidata 본문 제거 → *_count만
+      - related_queries의 sql_text 제거 → sql_preview만 (full은 detail 라우트)
+      - 응답 크기 56MB → ~5MB 목표
+      - op 1개의 무거운 데이터는 /operations/{seq}/detail 에서 lazy fetch
+    
+    v3.24.4 - MemoryError fix:
+      - parameters 88만 건 yield_per 스트림
+      - queries 7천 건 raw select
+    """
     file_obj = _check_file_access(file_id, current_user, db)
     
-    # v3.18 - 캐시 hit 시 즉시 반환
+    # 캐시 hit 시 즉시 반환
     if not nocache and file_obj.phase3_cache and file_obj.cache_version == _CACHE_VERSION:
         try:
             import json as _json
-            print(f"[/operations] file={file_id} CACHE HIT")
+            print(f"[/operations] file={file_id} CACHE HIT (slim v3.24.5)")
             return _json.loads(file_obj.phase3_cache)
         except Exception as e:
             print(f"[/operations] cache load 실패, 재계산: {e}")
     
+    import json as _json
+    import time as _time
+    from sqlalchemy import select
+    _t0 = _time.time()
+    
+    def _mem_mb():
+        try:
+            import psutil, os as _os
+            return psutil.Process(_os.getpid()).memory_info().rss / 1024 / 1024
+        except Exception:
+            return None
+    
+    _m_start = _mem_mb()
+    
+    # 1) ops 조회
+    _t = _time.time()
     ops = db.query(DebugLogOperation).filter(
         DebugLogOperation.file_id == file_id
     ).order_by(DebugLogOperation.seq).all()
+    _t_ops = (_time.time() - _t) * 1000
     
-    # 관련 SQL을 한 번에 조회 (seq → query 매핑)
-    queries = db.query(DebugLogQuery).filter(
-        DebugLogQuery.file_id == file_id
+    # 2) queries 조회 (raw select - sql_text 제외! 슬림 응답에서는 안 씀)
+    # detail 라우트에서 별도 fetch
+    _t = _time.time()
+    q_rows = db.execute(
+        select(
+            DebugLogQuery.id, DebugLogQuery.seq, DebugLogQuery.operation,
+            DebugLogQuery.primary_table, DebugLogQuery.statement_id,
+            DebugLogQuery.sql_preview,  # ← sql_text 빼고 sql_preview만
+            DebugLogQuery.laptime_ms, DebugLogQuery.timestamp,
+        ).where(DebugLogQuery.file_id == file_id)
     ).all()
-    query_map = {q.seq: q for q in queries}
     
-    # 메타 룩업 - SQL의 테이블 + Statement-Id 안 테이블
+    queries = [{
+        "id": r.id, "seq": r.seq, "operation": r.operation,
+        "primary_table": r.primary_table, "statement_id": r.statement_id,
+        "sql_preview": r.sql_preview,
+        "laptime_ms": r.laptime_ms, "timestamp": r.timestamp,
+    } for r in q_rows]
+    query_map = {q["seq"]: q for q in queries}
+    _t_queries = (_time.time() - _t) * 1000
+    
+    # 3) 메타 룩업
+    _t = _time.time()
     table_names = set()
     for q in queries:
-        if q.primary_table: table_names.add(q.primary_table)
-        stmt_tbl = _extract_table_from_statement_id(q.statement_id)
+        if q["primary_table"]: table_names.add(q["primary_table"])
+        stmt_tbl = _extract_table_from_statement_id(q["statement_id"])
         if stmt_tbl: table_names.add(stmt_tbl)
     meta_map = _build_meta_map(db, table_names)
+    _t_meta = (_time.time() - _t) * 1000
     
-    # v1.0 - 사전(DebugDictionary) 일괄 룩업 (Tobe용어/Tobe코드 흡수)
-    from models import DebugDictionary as _Dict
-    
-    def _normalize_var(name: str) -> str:
-        return re.sub(r'_[vn]\d+$', '', name.lower())
-    
-    # v3.2 - snake_case ↔ camelCase 변환 (사전은 보통 camelCase, 로그는 snake_case)
-    def _snake_to_camel(s: str) -> str:
-        # cus_no → cusNo, ctr_no_v1 → ctrNo
-        s = re.sub(r'_[vn]\d+$', '', s)
-        parts = s.split("_")
-        if len(parts) <= 1: return s
-        return parts[0] + "".join(p.capitalize() for p in parts[1:])
-    
-    def _camel_to_snake(s: str) -> str:
-        # cusNo → cus_no
-        return re.sub(r'(?<!^)(?=[A-Z])', '_', s).lower()
-    
-    # 파일의 모든 파라미터 - LData IN/OUT 매칭용
-    all_params = db.query(DebugLogParameter).filter(
-        DebugLogParameter.file_id == file_id
-    ).order_by(DebugLogParameter.line_no).all()
-    
-    # v3.3 - 사전은 메모리 캐시 사용 (매 요청마다 DB 쿼리 안 함)
-    term_dict, code_dict, total_dict_count = _dict_cache.get(db)
-    
-    if total_dict_count == 0:
-        print("[!] 디버그 사전이 비어있습니다. /api/debug-dict/import 로 Tobe용어/Tobe단어 가져오세요.")
-    
-    # v3.10 - 변수명 한글 lookup 메모이즈 (같은 변수가 수백 번 반복되어도 1번만 계산)
-    _name_kr_memo: dict = {}
-    def _name_kr(name: str) -> Optional[str]:
-        if name is None: return None
-        if name in _name_kr_memo:
-            return _name_kr_memo[name]
-        ln = (name or "").lower()
-        norm = _normalize_var(name)
-        candidates = [ln, norm, _snake_to_camel(norm).lower(), _camel_to_snake(norm)]
-        seen = set()
-        result = None
-        for cand in candidates:
-            if not cand or cand in seen: continue
-            seen.add(cand)
-            for cat in ("TERM", "WORD"):
-                if (cat, cand) in term_dict:
-                    result = term_dict[(cat, cand)]
-                    break
-            if result: break
-        _name_kr_memo[name] = result
-        return result
-    
-    _value_kr_memo: dict = {}
-    def _value_kr(name: str, value: Optional[str]) -> Optional[str]:
-        if not value: return None
-        key = (name, value)
-        if key in _value_kr_memo:
-            return _value_kr_memo[key]
-        v = value.strip()
-        norm = _normalize_var(name)
-        result = None
-        for cand in [norm, _snake_to_camel(norm).lower(), _camel_to_snake(norm)]:
-            r = code_dict.get((cand, v))
-            if r:
-                result = r
-                break
-        _value_kr_memo[key] = result
-        return result
-    
-    def _query_brief(q):
-        """오퍼레이션 우측 패널용 SQL 요약 (sql_text 포함 - Phase-III에서 풍부 표시)."""
+    # 4) related_queries 라이트 빌더 (sql_text 빼고 sql_preview만)
+    def _query_brief_light(q):
         meta = None
-        if q.primary_table and q.primary_table.upper() in meta_map:
-            meta = meta_map[q.primary_table.upper()]
+        if q["primary_table"] and q["primary_table"].upper() in meta_map:
+            meta = meta_map[q["primary_table"].upper()]
         else:
-            stmt_tbl = _extract_table_from_statement_id(q.statement_id)
+            stmt_tbl = _extract_table_from_statement_id(q["statement_id"])
             if stmt_tbl and stmt_tbl.upper() in meta_map:
                 meta = meta_map[stmt_tbl.upper()]
-        method = q.statement_id.split("/")[-1] if q.statement_id else None
+        method = q["statement_id"].split("/")[-1] if q["statement_id"] else None
         return {
-            "id": q.id, "seq": q.seq,
-            "operation": q.operation,
-            "primary_table": q.primary_table,
-            "statement_id": q.statement_id,
+            "id": q["id"], "seq": q["seq"],
+            "operation": q["operation"],
+            "primary_table": q["primary_table"],
+            "statement_id": q["statement_id"],
             "statement_method": method,
             "statement_action_ko": _method_to_korean(method) if method else None,
-            "sql_preview": q.sql_preview,
-            "sql_text": q.sql_text,  # v1.0 - 풀 SQL (Phase-III 우측 패널용)
-            "laptime_ms": q.laptime_ms,
-            "timestamp": q.timestamp,
+            "sql_preview": q["sql_preview"],
+            # sql_text 빼버림 - detail에서만 제공
+            "laptime_ms": q["laptime_ms"],
+            "timestamp": q["timestamp"],
             "meta": meta,
         }
     
-    import json as _json
-    import time as _time
-    _t0 = _time.time()
-    
-    # v3.11 - 진짜 O((N+M) log N) 알고리즘
-    # 핵심 아이디어:
-    #   1) ops를 start_line 오름차순 정렬
-    #   2) params를 line_no 오름차순 정렬 (이미 DB에서 ORDER BY)
-    #   3) 각 라인이 속한 op들 = start_line ≤ line ≤ end_line 인 op 모두
-    #      그중 가장 깊은(depth 큰) op = owner
-    #   4) 라인 증가에 따라 "활성 op 집합"을 증분 갱신
-    #      - start_line ≤ line인 op는 추가
-    #      - end_line < line인 op는 제거
-    #   5) 활성 집합에서 depth 최대값 op 찾기 = owner
-    
-    # ops를 두 번 정렬: 시작 순서 + 종료 순서
+    # 5) sweep-line으로 카운트만 집계 (페이로드 본문 저장 안 함)
     ops_with_lines = [o for o in ops if o.start_line and o.end_line]
     ops_by_start = sorted(ops_with_lines, key=lambda x: x.start_line)
     ops_by_end = sorted(ops_with_lines, key=lambda x: x.end_line)
     
-    # 각 op별 페이로드 미리 초기화
-    op_payloads: dict = {o.seq: {
-        "params_in": [], "params_out": [],
-        "json_values": [], "multidata": []
+    # v3.24.5 - 페이로드 본문 X, 카운트만
+    op_counts: dict = {o.seq: {
+        "params_in_count": 0, "params_out_count": 0,
+        "json_count": 0, "multidata_count": 0,
+        # 중복 제거용 (응답엔 안 들어감)
+        "_seen_in": set(), "_seen_out": set(),
     } for o in ops}
     
-    # 파라미터를 line_no로 정렬 (이미 DB에서 정렬됐지만 None 제거)
-    sorted_params = [p for p in all_params if p.line_no]
-    sorted_params.sort(key=lambda x: x.line_no)
-    
-    # 활성 op 집합 + depth 추적
-    # SortedList 없이 단순 dict + max로 처리 (op 동시 활성 수가 보통 작음 - 트리 깊이 5~10)
-    active_ops: dict = {}   # seq -> op (현재 라인이 그 안에 있는)
+    n_ops = len(ops_by_start)
+    active_ops: dict = {}
     start_idx = 0
     end_idx = 0
-    n_ops = len(ops_by_start)
     
     _t_setup = (_time.time() - _t0) * 1000
+    
+    # parameters 스트림 (v3.24.4 yield_per 그대로)
     _t_loop_start = _time.time()
     
-    for p in sorted_params:
-        line = p.line_no
+    param_stream = db.execute(
+        select(
+            DebugLogParameter.line_no,
+            DebugLogParameter.section,
+            DebugLogParameter.name,
+            DebugLogParameter.value,
+        )
+        .where(DebugLogParameter.file_id == file_id)
+        .where(DebugLogParameter.line_no.isnot(None))
+        .order_by(DebugLogParameter.line_no)
+        .execution_options(yield_per=5000)
+    )
+    
+    param_count = 0
+    for row in param_stream:
+        line_no, section, name, value = row
+        param_count += 1
+        line = line_no
         
-        # start_line ≤ line인 op들 활성으로 추가
         while start_idx < n_ops and ops_by_start[start_idx].start_line <= line:
             o = ops_by_start[start_idx]
             active_ops[o.seq] = o
             start_idx += 1
-        
-        # end_line < line인 op들 활성에서 제거
         while end_idx < n_ops and ops_by_end[end_idx].end_line < line:
             o = ops_by_end[end_idx]
             active_ops.pop(o.seq, None)
@@ -1850,156 +2028,212 @@ def get_operations(
         
         if not active_ops: continue
         
-        # 활성 중 가장 깊은 op = owner
         owner = max(active_ops.values(), key=lambda x: (x.depth or 0))
         owner_seq = owner.seq
+        section_u = (section or "").upper()
+        slot = op_counts[owner_seq]
         
-        section = (p.section or "").upper()
-        
-        if section == "JSON":
-            op_payloads[owner_seq]["json_values"].append({
-                "line_no": p.line_no,
-                "json_text": p.value,
-            })
+        if section_u == "JSON":
+            slot["json_count"] += 1
             continue
         
-        if section == "MULTIDATA":
-            try:
-                md = _json.loads(p.value or "{}")
-                cols = md.get("columns") or []
-                cols_kr = [_name_kr(c) for c in cols]
-                op_payloads[owner_seq]["multidata"].append({
-                    "line_no": p.line_no,
-                    "label": md.get("label") or p.name,
-                    "status": md.get("status"),
-                    "columns": cols,
-                    "columns_kr": cols_kr,
-                    "rows": md.get("rows") or [],
-                    "truncated": md.get("truncated", False),
-                    "total_rows": md.get("total_rows", len(md.get("rows") or [])),
-                })
-            except Exception:
-                pass
+        if section_u == "MULTIDATA":
+            slot["multidata_count"] += 1
             continue
         
-        # IN/OUT 분류
-        target_key = "params_out"
-        if section == "LDATA_IN" or "REQ" in section or "INPUT" in section:
-            target_key = "params_in"
-        elif section == "LDATA_OUT" or "RES" in section or "RESULT" in section:
-            target_key = "params_out"
+        # IN/OUT 분류 + 중복 제거 (count 만)
+        target_seen = "_seen_out"
+        target_count_key = "params_out_count"
+        if section_u == "LDATA_IN" or "REQ" in section_u or "INPUT" in section_u:
+            target_seen = "_seen_in"
+            target_count_key = "params_in_count"
+        elif section_u == "LDATA_OUT" or "RES" in section_u or "RESULT" in section_u:
+            target_seen = "_seen_out"
+            target_count_key = "params_out_count"
         
-        op_payloads[owner_seq][target_key].append({
-            "name": p.name,
-            "value": p.value,
-            "name_kr": _name_kr(p.name),
-            "value_kr": _value_kr(p.name, p.value),
-            "line_no": p.line_no,
-            "section": p.section,
-        })
+        key = (name, value)
+        seen_set = slot[target_seen]
+        if key in seen_set:
+            continue  # 중복은 카운트도 증가 안 함 (실제 표시될 unique 카운트)
+        seen_set.add(key)
+        slot[target_count_key] += 1
     
     _t_loop = (_time.time() - _t_loop_start) * 1000
     
-    # 중복 제거 (LOGICAL/PHYSICAL/DTO 각 시작마다 같은 LData 반복)
-    def _dedupe(rows):
-        seen = set()
-        out = []
-        for r in rows:
-            k = (r.get("name"), r.get("value"))
-            if k in seen: continue
-            seen.add(k)
-            out.append(r)
-        return out
+    # _seen_* 는 응답에서 제거 (메모리만 잠시 사용)
+    for seq in op_counts:
+        op_counts[seq].pop("_seen_in", None)
+        op_counts[seq].pop("_seen_out", None)
     
-    # 결과 조립
+    # 6) 결과 조립 (슬림 - 페이로드 본문 없음)
     result = []
     for o in ops:
         related_seqs = []
         if o.related_query_ids:
             try: related_seqs = _json.loads(o.related_query_ids)
             except: pass
-        related_queries = [_query_brief(query_map[s]) for s in related_seqs if s in query_map]
+        related_queries = [_query_brief_light(query_map[s]) for s in related_seqs if s in query_map]
         
-        payload = op_payloads.get(o.seq, {"params_in": [], "params_out": [], "json_values": [], "multidata": []})
+        counts = op_counts.get(o.seq, {
+            "params_in_count": 0, "params_out_count": 0,
+            "json_count": 0, "multidata_count": 0,
+        })
         
         result.append({
             "id": o.id, "seq": o.seq,
-            "depth": o.depth,
-            "parent_seq": o.parent_seq,
-            "model_root": o.model_root,
-            "logical_path": o.logical_path,
-            "domain": o.domain,
-            "category": o.category,
-            "subcategory": o.subcategory,
-            "component": o.component,
-            "operation_name": o.operation_name,
-            "java_class": o.java_class,
-            "java_method": o.java_method,
-            "java_dto": o.java_dto,
-            "start_timestamp": o.start_timestamp,
-            "end_timestamp": o.end_timestamp,
-            "start_line": o.start_line,
-            "end_line": o.end_line,
+            "depth": o.depth, "parent_seq": o.parent_seq,
+            "model_root": o.model_root, "logical_path": o.logical_path,
+            "domain": o.domain, "category": o.category, "subcategory": o.subcategory,
+            "component": o.component, "operation_name": o.operation_name,
+            "java_class": o.java_class, "java_method": o.java_method, "java_dto": o.java_dto,
+            "start_timestamp": o.start_timestamp, "end_timestamp": o.end_timestamp,
+            "start_line": o.start_line, "end_line": o.end_line,
             "duration_ms": o.duration_ms,
-            "result_status": o.result_status,
-            "result_label": o.result_label,
-            "guid": o.guid,  # v3.13 - 거래 GUID
+            "result_status": o.result_status, "result_label": o.result_label,
+            "guid": o.guid,
             "related_queries": related_queries,
-            "params_in": _dedupe(payload["params_in"]),
-            "params_out": _dedupe(payload["params_out"]),
-            "json_values": payload["json_values"],
-            "multidata": payload["multidata"],
+            # v3.24.5 - 페이로드는 카운트만 (본문은 detail 라우트)
+            "params_in_count": counts["params_in_count"],
+            "params_out_count": counts["params_out_count"],
+            "json_count": counts["json_count"],
+            "multidata_count": counts["multidata_count"],
+            # 옛 키는 빈 배열로 유지 (구버전 프론트 호환 안전망 - 옵션)
+            # "params_in": [], "params_out": [], "json_values": [], "multidata": [],
         })
     
-    # v0.95 - 인사이트: 개발자가 보고 즉시 파악할 수 있는 핵심 통계
+    # 7) 인사이트 (그대로 - related_queries에서 sql_text 빠진 것 외 동일)
     from collections import Counter as _Counter
     
-    # 1) 성능 핫스팟 - 가장 오래 걸린 컴포넌트 Top 10
     sorted_by_dur = sorted(
         [r for r in result if r.get("duration_ms")],
         key=lambda x: -(x.get("duration_ms") or 0)
     )[:10]
     hotspots = [{
-        "seq": r["seq"],
-        "operation_name": r["operation_name"],
-        "domain": r["domain"],
-        "duration_ms": r["duration_ms"],
-        "depth": r["depth"],
-        "sql_count": len(r["related_queries"]),
+        "seq": r["seq"], "operation_name": r["operation_name"],
+        "domain": r["domain"], "duration_ms": r["duration_ms"],
+        "depth": r["depth"], "sql_count": len(r["related_queries"]),
     } for r in sorted_by_dur]
     
-    # 2) N+1 후보 - 같은 operation_name + java_method 조합이 N번 이상 호출
+    # v3.25.4 - N+1 본질 fix
+    # 이전 버그: (operation_name, java_method)로만 카운트 → 다른 SQL이라도 같은 메서드면 N+1로 오탐
+    #   특히 채번/dual 쿼리: SELECT SEQ_X.NEXTVAL FROM dual (시퀀스 다르지만 같은 메서드)
+    # fix:
+    #   1) 채번/dual SQL은 N+1 분석에서 자동 제외 (비즈니스 정상 흐름)
+    #   2) 매칭 키에 SQL signature 추가 (statement_id 또는 정규화된 sql_preview)
+    #   3) op이 자식 SQL을 안 가진 경우 (related_queries 빈 리스트) → 기존 방식 유지
+    
+    import re as _re_local
+    
+    # 채번 패턴 - Oracle dual + NEXTVAL/CURRVAL
+    _SEQ_PATTERN = _re_local.compile(r'(?i)\.(NEXTVAL|CURRVAL)\b')
+    _DUAL_FROM_PATTERN = _re_local.compile(r'(?i)\bFROM\s+DUAL\b')
+    
+    def _is_sequence_query(q):
+        """채번/시퀀스 쿼리 여부 판정.
+        
+        다음 중 하나면 채번:
+          - primary_table이 'dual'
+          - sql_preview에 .NEXTVAL / .CURRVAL 포함
+          - sql_preview에 'FROM DUAL' 포함
+          - statement_id에 sequence 또는 seq 키워드 (네임스페이스 또는 query 이름 어디든)
+        """
+        if not q:
+            return False
+        pt = (q.get("primary_table") or "").upper()
+        if pt == "DUAL":
+            return True
+        sql = q.get("sql_preview") or ""
+        if _SEQ_PATTERN.search(sql):
+            return True
+        if _DUAL_FROM_PATTERN.search(sql):
+            return True
+        sid = (q.get("statement_id") or "").lower()
+        if not sid:
+            return False
+        # statement_id 어디에든 'sequence' 키워드 포함
+        if "sequence" in sid:
+            return True
+        # query 이름 부분 (마지막 / 뒤)에 seq* 포함
+        last_part = sid.split("/")[-1] if "/" in sid else sid
+        if last_part.startswith("seq") or "_seq_" in last_part or last_part.endswith("seq"):
+            return True
+        return False
+    
+    def _sql_signature(q):
+        """SQL의 식별 키 - statement_id 우선, 없으면 정규화된 sql_preview."""
+        if not q:
+            return None
+        sid = q.get("statement_id")
+        if sid:
+            return f"sid:{sid}"
+        # statement_id 없으면 sql_preview 정규화
+        sql = (q.get("sql_preview") or "").strip()
+        if not sql:
+            return None
+        # 정규화: 소문자, 공백 정리, 리터럴/숫자/파라미터 마스킹
+        s = sql.lower()
+        s = _re_local.sub(r"'[^']*'", "'?'", s)         # 'abc' → '?'
+        s = _re_local.sub(r"\b\d+\b", "?", s)            # 숫자 → ?
+        s = _re_local.sub(r":\w+", ":?", s)              # :param → :?
+        s = _re_local.sub(r"\?+", "?", s)                # ?, ?? → ?
+        s = _re_local.sub(r"\s+", " ", s)                # 공백 정리
+        return f"sql:{s[:200]}"                           # 너무 긴 SQL 컷
+    
+    # N+1 후보 - op 단위로 SQL signature 추출
     op_calls = _Counter()
     for r in result:
-        key = (r.get("operation_name"), r.get("java_method"))
-        if key[0]:
+        op_name = r.get("operation_name")
+        if not op_name:
+            continue
+        java_method = r.get("java_method")
+        related = r.get("related_queries") or []
+        
+        # 채번 SQL 제외한 실제 비즈니스 SQL
+        non_seq_queries = [q for q in related if not _is_sequence_query(q)]
+        
+        if not non_seq_queries:
+            # 자식 SQL 없거나 모두 채번 → op 자체로 카운트 (기존 방식)
+            # (자체 호출 반복도 의미는 있을 수 있음 - 단 채번만 있는 op는 N+1 후보 아님)
+            if not related:
+                # 자식 SQL 자체가 없는 op (예: 비즈니스 로직만)
+                key = (op_name, java_method, None)
+                op_calls[key] += 1
+            # 모두 채번이면 N+1 후보 아님 (skip)
+            continue
+        
+        # 자식 SQL signature 별로 카운트
+        # (한 op 안에 여러 SQL 있으면 각각 카운트 - SQL signature가 진짜 N+1 키)
+        for q in non_seq_queries:
+            sig = _sql_signature(q)
+            key = (op_name, java_method, sig)
             op_calls[key] += 1
-    n_plus_1 = [{
-        "operation_name": k[0],
-        "java_method": k[1],
-        "count": v,
-    } for k, v in op_calls.most_common(10) if v >= 2]
     
-    # 3) 도메인 분포
+    n_plus_1 = []
+    for k, v in op_calls.most_common(20):
+        if v < 5:   # 임계값 5회 (이전: 2회 → 너무 민감)
+            continue
+        n_plus_1.append({
+            "operation_name": k[0],
+            "java_method": k[1],
+            "sql_signature": k[2] if k[2] else None,  # v3.25.4 - 어떤 SQL인지
+            "count": v,
+        })
+    n_plus_1 = n_plus_1[:10]   # 상위 10건
+    
     domain_dist = _Counter(r.get("domain") for r in result if r.get("domain"))
     domain_stats = [{"domain": d, "count": c, "total_ms": sum(r.get("duration_ms") or 0
                      for r in result if r.get("domain") == d)}
                     for d, c in domain_dist.most_common()]
     
-    # 4) 깊이 분포 - 호출 깊이별 컴포넌트 수
     depth_dist = _Counter(r["depth"] for r in result)
     depth_stats = [{"depth": d, "count": c} for d, c in sorted(depth_dist.items())]
     
-    # 5) 실패 노드 (result_status='false')
     failures = [{
-        "seq": r["seq"],
-        "operation_name": r["operation_name"],
-        "domain": r["domain"],
-        "result_label": r["result_label"],
+        "seq": r["seq"], "operation_name": r["operation_name"],
+        "domain": r["domain"], "result_label": r["result_label"],
         "duration_ms": r["duration_ms"],
     } for r in result if r.get("result_status") == "false"]
     
-    # 6) SQL 핫스팟 - 가장 호출 많은 테이블 + 누적 시간
     sql_table_calls = _Counter()
     sql_table_time = {}
     for r in result:
@@ -2011,14 +2245,11 @@ def get_operations(
         "table": t, "count": c, "total_ms": sql_table_time.get(t, 0)
     } for t, c in sql_table_calls.most_common(10)]
     
-    # 7) 거래 요약
     total_dur = sum(r.get("duration_ms") or 0 for r in result if r.get("depth") == 0)
     total_sql = sum(len(r["related_queries"]) for r in result)
     max_depth = max((r["depth"] for r in result), default=0)
     
-    # v0.98 - 호출 관계 그래프 (operation_name 기준)
-    # 같은 이름의 컴포넌트가 어디서 호출되는지, 어디를 호출하는지
-    call_graph = {}  # {operation_name: {"callers": [{name, count}], "callees": [{name, count}], "total_calls": int}}
+    call_graph = {}
     op_by_seq = {r["seq"]: r for r in result}
     for r in result:
         name = r["operation_name"]
@@ -2030,7 +2261,6 @@ def get_operations(
             }
         call_graph[name]["total_calls"] += 1
         call_graph[name]["total_ms"] += (r.get("duration_ms") or 0)
-        # 부모 = caller
         if r["parent_seq"] and r["parent_seq"] in op_by_seq:
             parent_name = op_by_seq[r["parent_seq"]]["operation_name"]
             if parent_name:
@@ -2038,21 +2268,17 @@ def get_operations(
                 if parent_name in call_graph:
                     call_graph[parent_name]["callees"][name] += 1
     
-    # 가장 많이 호출되는 컴포넌트 + 가장 많이 호출하는 컴포넌트
     call_graph_list = [{
         "name": cg["name"],
-        "total_calls": cg["total_calls"],
-        "total_ms": cg["total_ms"],
+        "total_calls": cg["total_calls"], "total_ms": cg["total_ms"],
         "callers": [{"name": k, "count": v} for k, v in cg["callers"].most_common(5)],
         "callees": [{"name": k, "count": v} for k, v in cg["callees"].most_common(5)],
     } for cg in call_graph.values()]
     call_graph_list.sort(key=lambda x: -x["total_calls"])
     
-    # v3.11 - 성능 진단 로그
+    # 진단 로그 (응답 크기 측정 추가)
     _t_total = (_time.time() - _t0) * 1000
-    print(f"[/operations] file={file_id} ops={len(ops)} params={len(all_params)} | "
-          f"setup={_t_setup:.0f}ms loop={_t_loop:.0f}ms total={_t_total:.0f}ms | "
-          f"_name_kr_memo={len(_name_kr_memo)} _value_kr_memo={len(_value_kr_memo)}")
+    _m_end = _mem_mb()
     
     response = {
         "operations": result,
@@ -2070,15 +2296,27 @@ def get_operations(
             "depth_stats": depth_stats,
             "failures": failures,
             "sql_hotspots": sql_hotspots,
-            "call_graph": call_graph_list[:20],  # 상위 20개만
+            "call_graph": call_graph_list[:20],
         },
     }
     
-    # v3.18 - 결과를 DB에 캐시 (다음 호출은 즉시 반환)
+    # 응답 크기 측정 (진단용)
+    response_json = _json.dumps(response, ensure_ascii=False, default=str)
+    response_mb = len(response_json.encode('utf-8')) / 1024 / 1024
+    
+    mem_str = ""
+    if _m_start is not None:
+        mem_str = f" | mem={_m_start:.0f}->{_m_end:.0f}MB"
+    
+    print(f"[/operations] file={file_id} ops={len(ops)} queries={len(queries)} params={param_count} | "
+          f"ops={_t_ops:.0f}ms queries={_t_queries:.0f}ms meta={_t_meta:.0f}ms "
+          f"setup={_t_setup:.0f}ms loop={_t_loop:.0f}ms total={_t_total:.0f}ms"
+          f"{mem_str} | resp={response_mb:.2f}MB (slim v3.24.5)")
+    
+    # 캐시 저장
     try:
-        import json as _json
         from datetime import datetime as _dt
-        file_obj.phase3_cache = _json.dumps(response, ensure_ascii=False, default=str)
+        file_obj.phase3_cache = response_json
         file_obj.cache_version = _CACHE_VERSION
         file_obj.cache_built_at = _dt.now()
         db.commit()
@@ -2090,9 +2328,280 @@ def get_operations(
     return response
 
 
-# ============================================================
-# 마인드맵 데이터 (시각화용)
-# ============================================================
+@router.get("/{file_id}/operations/{seq}/detail")
+def get_operation_detail(
+    file_id: int,
+    seq: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    op 1개의 무거운 페이로드만 반환 (lazy fetch).
+    
+    v3.24.5 신규 - /operations 응답 슬림화에 따른 detail 분리.
+    프론트에서 노드 클릭 시 호출. op 1개 분량이라 매번 즉석 계산해도 가벼움.
+    
+    응답:
+      {
+        "params_in":  [{name, value, name_kr, value_kr, line_no, section}, ...],
+        "params_out": [...],
+        "json_values": [{line_no, json_text}, ...],
+        "multidata":  [{line_no, label, status, columns, columns_kr, rows, ...}, ...],
+        "related_queries_full": [{...with sql_text...}, ...],
+      }
+    """
+    file_obj = _check_file_access(file_id, current_user, db)
+    
+    import json as _json
+    import time as _time
+    from sqlalchemy import select
+    _t0 = _time.time()
+    
+    # 1) 대상 op 조회
+    target_op = db.query(DebugLogOperation).filter(
+        DebugLogOperation.file_id == file_id,
+        DebugLogOperation.seq == seq,
+    ).first()
+    
+    if not target_op:
+        raise HTTPException(status_code=404, detail=f"operation seq={seq} not found")
+    
+    if not target_op.start_line or not target_op.end_line:
+        # 라인 범위가 없으면 빈 detail 반환
+        return {
+            "seq": seq,
+            "params_in": [], "params_out": [],
+            "json_values": [], "multidata": [],
+            "related_queries_full": [],
+        }
+    
+    # 2) 동일 file의 모든 ops를 가져와서 sweep-line으로 owner 판정
+    # (target_op만 보면 자손 ops가 더 깊은 owner라는 걸 못 알아냄)
+    all_ops = db.query(DebugLogOperation).filter(
+        DebugLogOperation.file_id == file_id
+    ).order_by(DebugLogOperation.seq).all()
+    
+    ops_with_lines = [o for o in all_ops if o.start_line and o.end_line]
+    
+    # target의 line 범위 안에 있는 parameters만 가져옴 (전체 88만건이 아닌 수십~수천건)
+    _t = _time.time()
+    param_rows = db.execute(
+        select(
+            DebugLogParameter.line_no,
+            DebugLogParameter.section,
+            DebugLogParameter.name,
+            DebugLogParameter.value,
+        )
+        .where(DebugLogParameter.file_id == file_id)
+        .where(DebugLogParameter.line_no.isnot(None))
+        .where(DebugLogParameter.line_no >= target_op.start_line)
+        .where(DebugLogParameter.line_no <= target_op.end_line)
+        .order_by(DebugLogParameter.line_no)
+    ).all()
+    _t_params = (_time.time() - _t) * 1000
+    
+    # 3) sweep-line으로 owner 판정 (target_op 안에 있는 라인이라도 자손 op가 더 깊은 owner면 자손 거)
+    # target_op.line 범위 안의 ops만 활성 후보로 추리기
+    candidate_ops = [
+        o for o in ops_with_lines
+        if (o.start_line >= target_op.start_line or o.end_line >= target_op.start_line)
+        and (o.start_line <= target_op.end_line)
+    ]
+    cand_by_start = sorted(candidate_ops, key=lambda x: x.start_line)
+    cand_by_end = sorted(candidate_ops, key=lambda x: x.end_line)
+    
+    # 사전 캐시
+    term_dict, code_dict, _ = _dict_cache.get(db)
+    
+    def _normalize_var(name: str) -> str:
+        return re.sub(r'_[vn]\d+$', '', (name or '').lower())
+    
+    def _snake_to_camel(s: str) -> str:
+        s = re.sub(r'_[vn]\d+$', '', s)
+        parts = s.split("_")
+        if len(parts) <= 1: return s
+        return parts[0] + "".join(p.capitalize() for p in parts[1:])
+    
+    def _camel_to_snake(s: str) -> str:
+        return re.sub(r'(?<!^)(?=[A-Z])', '_', s).lower()
+    
+    _name_kr_memo: dict = {}
+    def _name_kr(name):
+        if name is None: return None
+        if name in _name_kr_memo: return _name_kr_memo[name]
+        ln = (name or "").lower()
+        norm = _normalize_var(name)
+        candidates = [ln, norm, _snake_to_camel(norm).lower(), _camel_to_snake(norm)]
+        seen = set()
+        result = None
+        for cand in candidates:
+            if not cand or cand in seen: continue
+            seen.add(cand)
+            for cat in ("TERM", "WORD"):
+                if (cat, cand) in term_dict:
+                    result = term_dict[(cat, cand)]
+                    break
+            if result: break
+        _name_kr_memo[name] = result
+        return result
+    
+    _value_kr_memo: dict = {}
+    def _value_kr(name, value):
+        if not value: return None
+        key = (name, value)
+        if key in _value_kr_memo: return _value_kr_memo[key]
+        v = value.strip()
+        norm = _normalize_var(name)
+        result = None
+        for cand in [norm, _snake_to_camel(norm).lower(), _camel_to_snake(norm)]:
+            r = code_dict.get((cand, v))
+            if r:
+                result = r
+                break
+        _value_kr_memo[key] = result
+        return result
+    
+    # 4) sweep-line - target seq의 페이로드만 모음
+    active_ops: dict = {}
+    start_idx = 0
+    end_idx = 0
+    n_cand = len(cand_by_start)
+    
+    payload_in = []
+    payload_out = []
+    json_vals = []
+    multidata = []
+    seen_in = set()
+    seen_out = set()
+    
+    for row in param_rows:
+        line_no, section, name, value = row
+        line = line_no
+        
+        while start_idx < n_cand and cand_by_start[start_idx].start_line <= line:
+            o = cand_by_start[start_idx]
+            active_ops[o.seq] = o
+            start_idx += 1
+        while end_idx < n_cand and cand_by_end[end_idx].end_line < line:
+            o = cand_by_end[end_idx]
+            active_ops.pop(o.seq, None)
+            end_idx += 1
+        
+        if not active_ops: continue
+        
+        owner = max(active_ops.values(), key=lambda x: (x.depth or 0))
+        # target seq가 owner인 라인만 수집
+        if owner.seq != seq:
+            continue
+        
+        section_u = (section or "").upper()
+        
+        if section_u == "JSON":
+            json_vals.append({"line_no": line_no, "json_text": value})
+            continue
+        
+        if section_u == "MULTIDATA":
+            try:
+                md = _json.loads(value or "{}")
+                cols = md.get("columns") or []
+                cols_kr = [_name_kr(c) for c in cols]
+                multidata.append({
+                    "line_no": line_no,
+                    "label": md.get("label") or name,
+                    "status": md.get("status"),
+                    "columns": cols, "columns_kr": cols_kr,
+                    "rows": md.get("rows") or [],
+                    "truncated": md.get("truncated", False),
+                    "total_rows": md.get("total_rows", len(md.get("rows") or [])),
+                })
+            except Exception:
+                pass
+            continue
+        
+        target_list = payload_out
+        seen_set = seen_out
+        if section_u == "LDATA_IN" or "REQ" in section_u or "INPUT" in section_u:
+            target_list = payload_in
+            seen_set = seen_in
+        elif section_u == "LDATA_OUT" or "RES" in section_u or "RESULT" in section_u:
+            target_list = payload_out
+            seen_set = seen_out
+        
+        key = (name, value)
+        if key in seen_set: continue
+        seen_set.add(key)
+        target_list.append({
+            "name": name, "value": value,
+            "name_kr": _name_kr(name),
+            "value_kr": _value_kr(name, value),
+            "line_no": line_no, "section": section,
+        })
+    
+    # 5) related_queries 풀 (sql_text 포함) - target_op의 related_query_ids만
+    related_queries_full = []
+    if target_op.related_query_ids:
+        try:
+            related_seqs = _json.loads(target_op.related_query_ids)
+        except:
+            related_seqs = []
+        if related_seqs:
+            q_rows = db.execute(
+                select(
+                    DebugLogQuery.id, DebugLogQuery.seq, DebugLogQuery.operation,
+                    DebugLogQuery.primary_table, DebugLogQuery.statement_id,
+                    DebugLogQuery.sql_preview, DebugLogQuery.sql_text,
+                    DebugLogQuery.laptime_ms, DebugLogQuery.timestamp,
+                ).where(DebugLogQuery.file_id == file_id)
+                 .where(DebugLogQuery.seq.in_(related_seqs))
+            ).all()
+            
+            # 메타 룩업
+            tbls = set()
+            for r in q_rows:
+                if r.primary_table: tbls.add(r.primary_table)
+                stmt_tbl = _extract_table_from_statement_id(r.statement_id)
+                if stmt_tbl: tbls.add(stmt_tbl)
+            meta_map_d = _build_meta_map(db, tbls)
+            
+            for r in q_rows:
+                meta = None
+                if r.primary_table and r.primary_table.upper() in meta_map_d:
+                    meta = meta_map_d[r.primary_table.upper()]
+                else:
+                    stmt_tbl = _extract_table_from_statement_id(r.statement_id)
+                    if stmt_tbl and stmt_tbl.upper() in meta_map_d:
+                        meta = meta_map_d[stmt_tbl.upper()]
+                method = r.statement_id.split("/")[-1] if r.statement_id else None
+                related_queries_full.append({
+                    "id": r.id, "seq": r.seq,
+                    "operation": r.operation,
+                    "primary_table": r.primary_table,
+                    "statement_id": r.statement_id,
+                    "statement_method": method,
+                    "statement_action_ko": _method_to_korean(method) if method else None,
+                    "sql_preview": r.sql_preview,
+                    "sql_text": r.sql_text,  # ★ detail에서만 풀 SQL 제공
+                    "laptime_ms": r.laptime_ms,
+                    "timestamp": r.timestamp,
+                    "meta": meta,
+                })
+    
+    _t_total = (_time.time() - _t0) * 1000
+    print(f"[/operations/{seq}/detail] file={file_id} params={len(param_rows)} "
+          f"in={len(payload_in)} out={len(payload_out)} json={len(json_vals)} "
+          f"multidata={len(multidata)} sql={len(related_queries_full)} | "
+          f"params={_t_params:.0f}ms total={_t_total:.0f}ms")
+    
+    return {
+        "seq": seq,
+        "params_in": payload_in,
+        "params_out": payload_out,
+        "json_values": json_vals,
+        "multidata": multidata,
+        "related_queries_full": related_queries_full,
+    }
+
+
 @router.get("/{file_id}/mindmap")
 def get_mindmap(
     file_id: int,

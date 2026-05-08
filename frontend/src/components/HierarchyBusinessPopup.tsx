@@ -1,17 +1,19 @@
 /**
- * 계층 III - 비즈니스 트리 + 개발자 인사이트 (v0.95).
+ * 계층 III - 비즈니스 트리 + 개발자 인사이트
+ *
+ * v3.24.5b - 클릭 성능 + lazy detail
+ *   - opBySeq + childrenBySeq Map 미리 빌드 (클릭 O(N) → O(1))
+ *   - TreeNodeView React.memo (영향 노드만 재렌더)
+ *   - 노드 선택 시 /operations/{seq}/detail lazy fetch (응답 슬림화 대응)
  *
  * 화면 구성:
- *   ┌─ 좌측 (55%): 비즈니스 컴포넌트 트리 ┬─ 우측 (45%): 4개 탭 ─────────┐
- *   │ ✓ ACSD_일자조회      [공통] 1ms    │ [상세] [핫스팟] [N+1] [요약]  │
- *   │   ✓ ACSD_일자기본상세조회 [SQL]     │                              │
- *   │ ✓ ACSD_렌터카계약변경등록  30ms    │  - 비즈니스 분류              │
- *   │   ...                              │  - 자바 구현                  │
- *   │                                    │  - 결과 / 실행 정보            │
- *   │                                    │  - 관련 SQL                   │
- *   └────────────────────────────────────┴───────────────────────────────┘
+ *   ┌─ 좌측: 비즈니스 컴포넌트 트리 ┬─ 우측: 4개 탭 ──────────┐
+ *   │ ✓ ACSD_일자조회 [공통] 1ms     │ [상세1] [상세2] [핫스팟] [N+1] │
+ *   │   ✓ ACSD_일자기본상세조회 [SQL]│                                │
+ *   │ ✓ ACSD_렌터카계약변경등록 30ms │  - 비즈니스 분류              │
+ *   └────────────────────────────────┴───────────────────────────────┘
  */
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useRef, memo } from "react";
 import {
   ChevronRight, ChevronDown, Activity, Database, Code,
   CheckCircle2, XCircle, Box, Layers, Zap, Repeat, BarChart3, AlertTriangle,
@@ -21,6 +23,7 @@ import DraggableWindow from "./DraggableWindow";
 import { copyToClipboard } from "../utils/clipboardUtils";
 import api from "../api/client";
 
+// v3.24.5b - Operation 타입: 응답 슬림화로 인해 페이로드는 옵셔널 (lazy fetch)
 interface Operation {
   id: number;
   seq: number;
@@ -43,14 +46,30 @@ interface Operation {
   duration_ms: number | null;
   result_status: string | null;
   result_label: string | null;
-  guid?: string | null;  // v3.13 - 거래 GUID
+  guid?: string | null;
   related_queries: any[];
+  // v3.24.5 - 카운트 (트리 응답에 포함)
+  params_in_count?: number;
+  params_out_count?: number;
+  json_count?: number;
+  multidata_count?: number;
+  // v3.24.5b - lazy detail로 채워질 필드 (옵셔널)
   params_in?: Array<{name: string; value: string; name_kr?: string | null; value_kr?: string | null; line_no?: number; section?: string}>;
   params_out?: Array<{name: string; value: string; name_kr?: string | null; value_kr?: string | null; line_no?: number; section?: string}>;
   json_values?: Array<{line_no: number; json_text: string}>;
   multidata?: Array<{line_no: number; label: string; status: string;
     columns: string[]; columns_kr?: (string | null)[];
     rows: string[][]; truncated?: boolean; total_rows?: number}>;
+  related_queries_full?: any[];  // detail에서 sql_text 포함
+}
+
+interface OperationDetail {
+  seq: number;
+  params_in: any[];
+  params_out: any[];
+  json_values: any[];
+  multidata: any[];
+  related_queries_full: any[];
 }
 
 interface Insights {
@@ -80,26 +99,22 @@ interface Insights {
 interface Props {
   data: { operations: Operation[]; insights: Insights } | null;
   onClose: () => void;
-  // 마인드맵 center 정보 (옵셔널)
   centerInfo?: any;
-  // v3.17 - 마커 검색용 파일 id
   fileId?: number | null;
 }
 
-// v3.0 - 표시용 op 이름 헬퍼: "ACSD_고객정보조회" → "고객정보조회"
-// 사용자(개발자)들이 ACSD_ 접두사를 안 보고 싶다고 함. 모든 표시 위치에서 적용.
 function displayOpName(name: string | null | undefined): string {
   if (!name) return "(unnamed)";
   return name.replace(/^ACSD_/, "");
 }
 
-// 트리 노드
 interface TreeNode {
   op: Operation;
   children: TreeNode[];
 }
 
-function buildTree(ops: Operation[]): TreeNode[] {
+// v3.24.5b - childrenBySeq 받아 O(1) 빌드
+function buildTree(ops: Operation[], childrenBySeq: Map<number, Operation[]>): TreeNode[] {
   const map: Record<number, TreeNode> = {};
   ops.forEach(o => { map[o.seq] = { op: o, children: [] }; });
   
@@ -150,7 +165,29 @@ function filterTree(roots: TreeNode[], q: string): TreeNode[] {
 export default function HierarchyBusinessPopup({ data, onClose, centerInfo, fileId }: Props) {
   const operations = data?.operations || [];
   const insights = data?.insights;
-  const tree = useMemo(() => buildTree(operations), [operations]);
+  
+  // v3.24.5b - 핵심 인덱스 미리 빌드 (operations 변경 시에만 재계산)
+  // opBySeq: 클릭 시 selectedOp lookup O(1)
+  // childrenBySeq: 자손 수집 시 filter() 안 함, O(1) lookup
+  const opBySeq = useMemo(() => {
+    const m = new Map<number, Operation>();
+    operations.forEach(o => m.set(o.seq, o));
+    return m;
+  }, [operations]);
+  
+  const childrenBySeq = useMemo(() => {
+    const m = new Map<number, Operation[]>();
+    operations.forEach(o => {
+      if (o.parent_seq !== null) {
+        const list = m.get(o.parent_seq);
+        if (list) list.push(o);
+        else m.set(o.parent_seq, [o]);
+      }
+    });
+    return m;
+  }, [operations]);
+  
+  const tree = useMemo(() => buildTree(operations, childrenBySeq), [operations, childrenBySeq]);
   
   const [openMap, setOpenMap] = useState<Record<number, boolean>>(() => {
     const m: Record<number, boolean> = {};
@@ -160,14 +197,15 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
   const [selectedSeq, setSelectedSeq] = useState<number | null>(
     operations.length > 0 ? operations[0].seq : null
   );
-  // v2.4 - 좌측 트리에서만 강조할 노드 (selectedSeq와 별개)
-  // [상세1] 카드 컴포넌트명 클릭 시 좌측 위치 표시용 - 우측 화면(selectedOp 기준)은 그대로 유지
   const [treeHighlightSeq, setTreeHighlightSeq] = useState<number | null>(null);
-  // v1.2 - 노드 선택 히스토리 (뒤로가기용)
   const [selectionHistory, setSelectionHistory] = useState<number[]>([]);
-  const skipHistoryRef = useRef(false);  // 뒤로가기 처리 중일 땐 push 안 함
+  const skipHistoryRef = useRef(false);
   
-  // 선택 변경 시 히스토리 push (뒤로가기 처리 중이 아닐 때만)
+  // v3.24.5b - lazy detail 메모리 캐시
+  const [detailMap, setDetailMap] = useState<Map<number, OperationDetail>>(new Map());
+  const [detailLoadingSeq, setDetailLoadingSeq] = useState<number | null>(null);
+  const detailFetchingRef = useRef<Set<number>>(new Set());  // 중복 fetch 방지
+  
   function selectSeqWithHistory(seq: number | null) {
     if (seq === null) { setSelectedSeq(null); return; }
     if (selectedSeq !== null && selectedSeq !== seq && !skipHistoryRef.current) {
@@ -175,7 +213,7 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     }
     skipHistoryRef.current = false;
     setSelectedSeq(seq);
-    setTreeHighlightSeq(null);  // v2.4 - 명시적 선택 시 highlight 초기화
+    setTreeHighlightSeq(null);
   }
   
   function goBack() {
@@ -185,21 +223,17 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     skipHistoryRef.current = true;
     setSelectedSeq(prev);
   }
+  
   const [search, setSearch] = useState("");
   const [tab, setTab] = useState<"detail" | "detail2" | "hotspots" | "n_plus_1" | "call_graph" | "summary">("detail2");
-  // v1.1 - 좌우 폭 조절 (% 단위)
-  const [leftPct, setLeftPct] = useState<number>(33);  // v3.0 - 1/3로 시작
+  const [leftPct, setLeftPct] = useState<number>(33);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  // v1.2 - 포커스 패널 ('left' = 트리 / 'right' = 우측 패널)
   const [focusedPane, setFocusedPane] = useState<"left" | "right">("left");
-  // v1.2 - [상세2] 카드별 4개 섹션 펼침 상태 (외부 제어)
-  // {seq: {java: bool, in: bool, out: bool, sql: bool}}
   const [cardOpenMap, setCardOpenMap] = useState<Record<number, {java: boolean; in: boolean; out: boolean; sql: boolean}>>({});
-  // v1.3 - 폴더 트리 펼침 상태 (op.seq → bool)
   const [treeFolderMap, setTreeFolderMap] = useState<Record<number, boolean>>({});
   
-  // v3.17 - 마커 검색 (####, @@@@ 등 개발자 자기 표시)
-  // 검색어 패턴이 "특수기호 위주(영문/한글 글자 거의 없음 + 특수기호 2자 이상)"이면 마커 모드 자동 진입
+  // v3.24.5e - 마커 검색 (별도 검색창에서 입력 - 자동 감지 안 함)
+  const [markerSearch, setMarkerSearch] = useState("");
   const [markerSearchOpen, setMarkerSearchOpen] = useState(false);
   const [markerResult, setMarkerResult] = useState<{
     query: string; total_matches: number;
@@ -208,20 +242,10 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
       domain: string | null; depth: number; match_count: number;
       matches: Array<{ line_no: number; snippet: string; kind: string }>;
     }>;
+    error?: string;
   } | null>(null);
   const [markerLoading, setMarkerLoading] = useState(false);
-  // 검색어가 마커성인지 판정
-  const isMarkerQuery = useMemo(() => {
-    const q = search.trim();
-    if (q.length < 2) return false;
-    // 알파벳/한글이 절반 이상이면 일반 검색
-    const alnumKr = (q.match(/[a-zA-Z가-힣0-9]/g) || []).length;
-    if (alnumKr / q.length > 0.5) return false;
-    // 특수기호가 2자 이상 연속으로 들어있는지
-    return /[!@#$%^&*~=+\-_*]{2,}/.test(q);
-  }, [search]);
   
-  // 마커 검색 결과를 op.seq → 매칭 카운트로
   const markerCountBySeq = useMemo(() => {
     const m = new Map<number, number>();
     if (!markerResult) return m;
@@ -229,9 +253,10 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     return m;
   }, [markerResult]);
   
-  // 마커 검색 실행 (debounce 400ms)
+  // v3.24.5e - 마커 검색은 markerSearch state가 있을 때만 fetch
   useEffect(() => {
-    if (!isMarkerQuery || !fileId) {
+    const q = markerSearch.trim();
+    if (q.length < 2 || !fileId) {
       setMarkerResult(null);
       setMarkerSearchOpen(false);
       return;
@@ -240,19 +265,23 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
       setMarkerLoading(true);
       try {
         const { data } = await api.get(`/debug-logs/${fileId}/marker-search`, {
-          params: { q: search.trim() },
+          params: { q },
         });
         setMarkerResult(data);
-        setMarkerSearchOpen(true);  // 결과 도착하면 자동으로 패널 열기
+        setMarkerSearchOpen(true);  // 결과창 자동 열기
       } catch (e: any) {
         console.error("[marker-search] 실패:", e?.message);
-        setMarkerResult(null);
+        setMarkerResult({
+          query: q, total_matches: 0, groups: [],
+          error: e?.message || "검색 실패"
+        });
+        setMarkerSearchOpen(true);
       } finally {
         setMarkerLoading(false);
       }
     }, 400);
     return () => window.clearTimeout(t);
-  }, [isMarkerQuery, search, fileId]);
+  }, [markerSearch, fileId]);
   
   function startResize(e: React.MouseEvent) {
     e.preventDefault();
@@ -270,8 +299,7 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     window.addEventListener("mouseup", up);
   }
   
-  // v1.2 - 세션 복원 (다른 페이지 갔다 와도 상태 유지)
-  // storageKey "hierarchy3" 안에 selectedSeq/tab/leftPct 유지
+  // 세션 복원
   useEffect(() => {
     try {
       const raw = sessionStorage.getItem("hierarchy3-state");
@@ -280,7 +308,6 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
         if (typeof s.tab === "string") setTab(s.tab);
         if (typeof s.leftPct === "number") setLeftPct(s.leftPct);
         if (typeof s.selectedSeq === "number") {
-          // op 존재할 때만
           if (operations.some(o => o.seq === s.selectedSeq)) setSelectedSeq(s.selectedSeq);
         }
       }
@@ -296,6 +323,7 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     } catch {}
   }, [tab, leftPct, selectedSeq]);
   
+  // 검색 시 조상 펼치기
   useEffect(() => {
     if (!search) return;
     const newOpen: Record<number, boolean> = {};
@@ -304,8 +332,8 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
         let cur: number | null = node.op.parent_seq;
         while (cur !== null) {
           newOpen[cur] = true;
-          const parent = operations.find(o => o.seq === cur);
-          cur = parent?.parent_seq ?? null;
+          const parentOp = opBySeq.get(cur);  // v3.24.5b - O(1)
+          cur = parentOp?.parent_seq ?? null;
         }
         newOpen[node.op.seq] = true;
       }
@@ -313,11 +341,117 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     }
     tree.forEach(expandAncestors);
     setOpenMap(newOpen);
-  }, [search, tree, operations]);
+  }, [search, tree, opBySeq]);
   
-  // v1.7 - 좌측 트리: depth 단계별 펼침/접기
-  // 펼침: 현재 펼쳐진 가장 깊은 depth + 1까지 펼침
-  // 접기: 가장 깊이 펼쳐진 depth만 접기 (역순)
+  // v3.24.5b - selectedSeq 변경 시 detail lazy fetch
+  // 캐시 hit → 즉시 사용. miss → fetch 후 캐시.
+  useEffect(() => {
+    if (!fileId || selectedSeq === null) return;
+    if (detailMap.has(selectedSeq)) return;  // 이미 받음
+    if (detailFetchingRef.current.has(selectedSeq)) return;  // fetch 중
+    
+    detailFetchingRef.current.add(selectedSeq);
+    setDetailLoadingSeq(selectedSeq);
+    
+    const _t0 = performance.now();
+    api.get(`/debug-logs/${fileId}/operations/${selectedSeq}/detail`)
+      .then(({data}) => {
+        setDetailMap(prev => {
+          const next = new Map(prev);
+          next.set(selectedSeq, data);
+          return next;
+        });
+        const _t = performance.now() - _t0;
+        console.log(`[op-detail] seq=${selectedSeq} api=${_t.toFixed(0)}ms in=${data.params_in?.length} out=${data.params_out?.length} json=${data.json_values?.length} md=${data.multidata?.length}`);
+      })
+      .catch((e: any) => {
+        console.error(`[op-detail] seq=${selectedSeq} 실패:`, e?.message);
+      })
+      .finally(() => {
+        detailFetchingRef.current.delete(selectedSeq);
+        // selectedSeq가 그 사이 변경됐을 수 있으므로 현재 selectedSeq와 비교
+        setDetailLoadingSeq(prev => prev === selectedSeq ? null : prev);
+      });
+  }, [selectedSeq, fileId, detailMap]);
+  
+  // v3.24.5b - 우측 패널 [상세1/상세2]에서 보이는 자손 op들도 미리 prefetch
+  // selectedSeq가 바뀌면 자손 수개~수십개 op의 detail을 백그라운드 prefetch (트리 펼침에 따라 추가 fetch)
+  // 이건 사용자가 자식 노드 클릭 시 즉시 응답하기 위함
+  useEffect(() => {
+    if (!fileId || selectedSeq === null) return;
+    
+    // selectedSeq의 직계/자손 op seq 수집 (최대 30개까지만 prefetch - 많아지면 의미 없음)
+    const toFetch: number[] = [];
+    const maxPrefetch = 30;
+    function collect(seq: number) {
+      if (toFetch.length >= maxPrefetch) return;
+      const kids = childrenBySeq.get(seq) || [];
+      for (const k of kids) {
+        if (toFetch.length >= maxPrefetch) break;
+        if (!detailMap.has(k.seq) && !detailFetchingRef.current.has(k.seq)) {
+          toFetch.push(k.seq);
+        }
+        collect(k.seq);
+      }
+    }
+    collect(selectedSeq);
+    
+    // 동시 fetch 5개로 제한
+    const concurrency = 5;
+    let idx = 0;
+    
+    function fetchNext() {
+      if (idx >= toFetch.length) return;
+      const seq = toFetch[idx++];
+      if (detailMap.has(seq) || detailFetchingRef.current.has(seq)) {
+        fetchNext();
+        return;
+      }
+      detailFetchingRef.current.add(seq);
+      api.get(`/debug-logs/${fileId}/operations/${seq}/detail`)
+        .then(({data}) => {
+          setDetailMap(prev => {
+            const next = new Map(prev);
+            next.set(seq, data);
+            return next;
+          });
+        })
+        .catch(() => {})
+        .finally(() => {
+          detailFetchingRef.current.delete(seq);
+          fetchNext();
+        });
+    }
+    
+    // 초기 동시 fetch
+    for (let i = 0; i < Math.min(concurrency, toFetch.length); i++) {
+      fetchNext();
+    }
+  }, [selectedSeq, fileId, childrenBySeq, detailMap]);
+  
+  // v3.24.5b - selectedOp + detail 합성 (메모이즈)
+  const selectedOp = useMemo<Operation | null>(() => {
+    if (selectedSeq === null) return null;
+    const base = opBySeq.get(selectedSeq);  // O(1)
+    if (!base) return null;
+    const detail = detailMap.get(selectedSeq);
+    if (!detail) return base;  // detail 도착 전 (카운트만)
+    return {
+      ...base,
+      params_in: detail.params_in,
+      params_out: detail.params_out,
+      json_values: detail.json_values,
+      multidata: detail.multidata,
+      // related_queries는 슬림 응답에 sql_preview만 있고, detail의 related_queries_full에 sql_text 포함
+      // RelatedQuery 컴포넌트가 sql_text || sql_preview로 분기하므로
+      // detail이 있으면 풀 버전으로 교체
+      related_queries: detail.related_queries_full && detail.related_queries_full.length > 0
+        ? detail.related_queries_full
+        : base.related_queries,
+    };
+  }, [selectedSeq, opBySeq, detailMap]);
+  
+  // depth 펼침/접기
   function expandAllLeft() {
     const maxOpenDepth = operations
       .filter(o => openMap[o.seq])
@@ -341,8 +475,6 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     setOpenMap(next);
   }
   
-  // v1.8 - 다음 액션 미리보기 (라벨 표시용)
-  // 좌측: 다음 펼침/접기 시 어느 depth가 변경되는지
   const leftPreview = useMemo(() => {
     const maxLogDepth = operations.reduce((m, o) => Math.max(m, o.depth), 0);
     const maxOpen = operations.filter(o => openMap[o.seq])
@@ -355,23 +487,21 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     };
   }, [operations, openMap]);
   
-  // v1.7 - 우측 [상세1] 그룹뷰: 폴더만 depth 단계별 펼침/접기
-  // (카드 4섹션은 그대로 유지 - 펼침/접기로 일괄 변경 안 함)
-  // selectedOp 기준 상대 depth (selectedOp = 0)
+  // v3.24.5b - selectedOp 기준 자손 검사도 childrenBySeq 사용
+  function isInGroup(op: Operation, groupRoot: Operation): boolean {
+    let cur: number | null = op.seq;
+    while (cur !== null) {
+      if (cur === groupRoot.seq) return true;
+      const p = opBySeq.get(cur);  // O(1)
+      cur = p?.parent_seq ?? null;
+    }
+    return false;
+  }
+  
   function expandAllRight() {
     if (!selectedOp) return;
     const baseDepth = selectedOp.depth;
-    // 현재 그룹뷰에 표시되는 op (selectedOp + 모든 자손)
-    const inGroup = (o: Operation) => {
-      let cur: number | null = o.seq;
-      while (cur !== null) {
-        if (cur === selectedOp.seq) return true;
-        const p = operations.find(x => x.seq === cur);
-        cur = p?.parent_seq ?? null;
-      }
-      return false;
-    };
-    const groupOps = operations.filter(inGroup);
+    const groupOps = operations.filter(o => isInGroup(o, selectedOp));
     
     const maxOpenRelDepth = groupOps
       .filter(o => treeFolderMap[o.seq])
@@ -387,16 +517,7 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
   function collapseAllRight() {
     if (!selectedOp) return;
     const baseDepth = selectedOp.depth;
-    const inGroup = (o: Operation) => {
-      let cur: number | null = o.seq;
-      while (cur !== null) {
-        if (cur === selectedOp.seq) return true;
-        const p = operations.find(x => x.seq === cur);
-        cur = p?.parent_seq ?? null;
-      }
-      return false;
-    };
-    const groupOps = operations.filter(inGroup);
+    const groupOps = operations.filter(o => isInGroup(o, selectedOp));
     
     const maxOpenRelDepth = groupOps
       .filter(o => treeFolderMap[o.seq])
@@ -410,21 +531,12 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     setTreeFolderMap(next);
   }
   
-  // v1.8 - 우측 단계 미리보기 (selectedOp 기준 상대 depth)
   const rightPreview = useMemo(() => {
-    const sop = operations.find(o => o.seq === selectedSeq);
+    if (!selectedSeq) return { nextExpandDepth: 0, canExpand: false, nextCollapseDepth: 0, canCollapse: false };
+    const sop = opBySeq.get(selectedSeq);
     if (!sop) return { nextExpandDepth: 0, canExpand: false, nextCollapseDepth: 0, canCollapse: false };
     const baseDepth = sop.depth;
-    const inGroup = (o: Operation) => {
-      let cur: number | null = o.seq;
-      while (cur !== null) {
-        if (cur === sop.seq) return true;
-        const p = operations.find(x => x.seq === cur);
-        cur = p?.parent_seq ?? null;
-      }
-      return false;
-    };
-    const groupOps = operations.filter(inGroup);
+    const groupOps = operations.filter(o => isInGroup(o, sop));
     const maxRelDepth = groupOps.reduce((m, o) => Math.max(m, o.depth - baseDepth), 0);
     const maxOpenRel = groupOps.filter(o => treeFolderMap[o.seq])
       .reduce((m, o) => Math.max(m, o.depth - baseDepth), -1);
@@ -434,49 +546,42 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
       nextCollapseDepth: maxOpenRel,
       canCollapse: maxOpenRel >= 0,
     };
-  }, [selectedSeq, operations, treeFolderMap]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSeq, operations, treeFolderMap, opBySeq]);
   
-  // 탭 클릭 시 관련 노드로 점프하는 핸들러
-  // (트리/탭 모두 변경 - 핫스팟/N+1/호출관계 탭에서 사용)
   function jumpToOp(seq: number) {
-    const op = operations.find(o => o.seq === seq);
+    const op = opBySeq.get(seq);  // O(1)
     if (!op) return;
-    // 조상 펼치기
     const newOpen = { ...openMap };
     let cur: number | null = op.parent_seq;
     while (cur !== null) {
       newOpen[cur] = true;
-      const parent = operations.find(o => o.seq === cur);
-      cur = parent?.parent_seq ?? null;
+      const parentOp = opBySeq.get(cur);  // O(1)
+      cur = parentOp?.parent_seq ?? null;
     }
     setOpenMap(newOpen);
     selectSeqWithHistory(seq);
-    setTab("detail2");  // v1.3 - 그룹뷰가 신규 상세1
+    setTab("detail2");
   }
   
-  // v2.0/v2.4 - 좌측 트리만 위치 표시 (우측은 그대로 유지)
-  // [상세1] 카드의 컴포넌트명 클릭 시 사용
-  // selectedSeq는 그대로 → DetailGroupPanel(우측)은 영향 없음
-  // treeHighlightSeq만 변경 → 좌측 트리에서만 강조
   function revealInLeftTree(seq: number) {
-    const op = operations.find(o => o.seq === seq);
+    const op = opBySeq.get(seq);  // O(1)
     if (!op) return;
-    // 조상 펼치기 + 자기 자신도 (자식이 보이도록)
     const newOpen = { ...openMap, [op.seq]: true };
     let cur: number | null = op.parent_seq;
     while (cur !== null) {
       newOpen[cur] = true;
-      const parent = operations.find(o => o.seq === cur);
-      cur = parent?.parent_seq ?? null;
+      const parentOp = opBySeq.get(cur);  // O(1)
+      cur = parentOp?.parent_seq ?? null;
     }
     setOpenMap(newOpen);
-    setTreeHighlightSeq(seq);  // 좌측 트리만 강조 (우측 selectedSeq는 그대로)
+    setTreeHighlightSeq(seq);
   }
   
   const filteredTree = useMemo(() => filterTree(tree, search), [tree, search]);
-  const selectedOp = operations.find(o => o.seq === selectedSeq) || null;
   
   return (
+    <>
     <DraggableWindow
       storageKey="hierarchy3"
       title="Phase-III 디버그"
@@ -486,102 +591,42 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
       defaultWidth={1400}
       defaultHeight={780}
       showSearch
-      searchPlaceholder="컴포넌트 / 액션명 / 자바클래스 / 테이블 / 담당자 검색..."
+      searchPlaceholder="트리 검색 (컴포넌트/액션/자바클래스)"
       onSearchChange={setSearch}
+      showSearch2
+      searchPlaceholder2="마커 검색 (####, @@@@ 등)"
+      onSearch2Change={setMarkerSearch}
+      search2Icon={Search}
+      search2Loading={markerLoading}
+      search2AccentColor="rgb(245 158 11)"
       onBack={goBack}
       canGoBack={selectionHistory.length > 0}
     >
       {(fontSize, _search, accentColor, mainColor) => (
         <div ref={containerRef} className="flex h-full relative" style={{ fontSize: `${fontSize}px` }}>
-          {/* v3.17 - 마커 검색 결과 플로팅 패널 */}
-          {markerSearchOpen && markerResult && markerResult.total_matches > 0 && (
-            <div
-              className="absolute z-20 rounded-lg border-2 shadow-2xl"
+          {/* v3.24.5e - 매칭 없음 토스트 (작은 알림, 백드롭 없음) */}
+          {markerSearch.trim().length >= 2 && markerResult && markerResult.total_matches === 0 && !markerLoading && (
+            <div className="absolute top-2 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-lg shadow-2xl pointer-events-auto"
               style={{
-                top: 8,
-                left: 8,
-                width: 360,
-                maxHeight: "75%",
                 background: "rgb(var(--c-surface))",
-                borderColor: accentColor || "rgb(13 148 136)",
-                display: "flex",
-                flexDirection: "column",
+                border: `2px solid rgb(245 158 11)`,
               }}>
-              <div className="px-3 py-2 border-b border-border flex items-center gap-2 flex-shrink-0"
-                style={{ background: `${accentColor || "rgb(13 148 136)"}10` }}>
-                <Search size={fontSize} style={{ color: accentColor || "rgb(13 148 136)" }} />
-                <span className="font-bold flex-1" style={{ fontSize: fontSize, color: accentColor || "rgb(13 148 136)" }}>
-                  마커 검색
-                </span>
-                <span className="mono px-1.5 py-0.5 rounded text-white font-bold" 
-                  style={{ fontSize: fontSize - 2, background: accentColor || "rgb(13 148 136)" }}>
+              <span style={{ fontSize: fontSize - 1 }}>
+                <span className="mono font-bold mr-2 px-1.5 py-0.5 rounded text-white"
+                  style={{ background: "rgb(245 158 11)", fontSize: fontSize - 2 }}>
                   {markerResult.query}
                 </span>
-                <span className="text-muted" style={{ fontSize: fontSize - 1 }}>
-                  {markerResult.total_matches}건 / {markerResult.groups.length}컴포넌트
-                </span>
-                <button onClick={() => setMarkerSearchOpen(false)}
-                  className="hover:bg-surface2 rounded p-0.5"
-                  title="닫기 (검색어 지우면 자동 닫힘)">
-                  <X size={fontSize} className="text-muted" />
-                </button>
-              </div>
-              <div className="overflow-y-auto flex-1 p-2 space-y-1">
-                {markerResult.groups.map(g => (
-                  <button key={g.seq}
-                    onClick={() => {
-                      selectSeqWithHistory(g.seq);
-                      revealInLeftTree(g.seq);
-                    }}
-                    className="w-full text-left px-2 py-1.5 rounded hover:bg-surface2 border border-border transition-colors block"
-                    style={{ fontSize: fontSize - 1 }}>
-                    <div className="flex items-center gap-2">
-                      <span className="mono font-bold flex-shrink-0 px-1.5 py-0.5 rounded text-white"
-                        style={{ background: accentColor || "rgb(13 148 136)", fontSize: fontSize - 2 }}>
-                        {g.match_count}
-                      </span>
-                      <span className="font-semibold truncate" title={g.operation_name || ""}>
-                        {displayOpName(g.operation_name)}
-                      </span>
-                    </div>
-                    {g.java_class && (
-                      <div className="mono text-muted truncate mt-0.5 ml-1" 
-                        style={{ fontSize: fontSize - 3 }} title={g.java_class}>
-                        {g.java_class.split(".").pop()}
-                      </div>
-                    )}
-                    {g.matches.slice(0, 2).map((m, i) => (
-                      <div key={i} className="mono text-muted truncate mt-0.5 ml-1"
-                        style={{ fontSize: fontSize - 3 }} title={m.snippet}>
-                        L{m.line_no} · {m.snippet}
-                      </div>
-                    ))}
-                    {g.matches.length > 2 && (
-                      <div className="text-muted mt-0.5 ml-1 italic" style={{ fontSize: fontSize - 3 }}>
-                        + {g.matches.length - 2}건 더
-                      </div>
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          {markerLoading && (
-            <div className="absolute z-20 top-2 left-2 px-3 py-1.5 rounded-lg shadow-lg"
-              style={{ background: "rgb(var(--c-surface))", border: "1px solid rgb(var(--c-border))" }}>
-              <span className="text-muted" style={{ fontSize: fontSize - 1 }}>마커 검색 중...</span>
-            </div>
-          )}
-          {isMarkerQuery && markerResult && markerResult.total_matches === 0 && !markerLoading && (
-            <div className="absolute z-20 top-2 left-2 px-3 py-1.5 rounded-lg shadow-lg"
-              style={{ background: "rgb(var(--c-surface))", border: "1px solid rgb(var(--c-border))" }}>
-              <span className="text-muted" style={{ fontSize: fontSize - 1 }}>
-                "{markerResult.query}" 매칭 없음
+                매칭 없음
+                {markerResult.error && (
+                  <span className="text-muted ml-2" style={{ fontSize: fontSize - 2 }}>
+                    ({markerResult.error})
+                  </span>
+                )}
               </span>
             </div>
           )}
           
-          {/* 좌측: 비즈니스 트리 - v1.2 포커스 시 테두리 강조 */}
+          {/* 좌측: 비즈니스 트리 */}
           <div
             onMouseDown={() => setFocusedPane("left")}
             className="flex flex-col transition-all"
@@ -602,7 +647,6 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
               {centerInfo?.center?.service_korean && (
                 <span style={{ fontWeight: 500 }}>{centerInfo.center.service_korean}</span>
               )}
-              {/* v3.13 - 거래 GUID (op들에서 distinct, 보통 1건) */}
               {(() => {
                 const guidSet = new Set<string>();
                 operations.forEach(o => { if (o.guid) guidSet.add(o.guid); });
@@ -642,7 +686,6 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
                   )}
                 </span>
               )}
-              {/* v1.5/1.8 - 좌측 패널 우상단 펼침/접기 (depth 단계별 + 라벨 동적) */}
               <div className="flex gap-1 flex-shrink-0">
                 <button onClick={expandAllLeft} disabled={!leftPreview.canExpand}
                   className="px-1.5 py-0.5 rounded-sm border border-border hover:bg-brand hover:text-white hover:border-brand transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-text disabled:hover:border-border"
@@ -689,7 +732,7 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
             </div>
           </div>
           
-          {/* v1.2 - 사이즈 조절 핸들 (색상 강조 + ⇔ 화살표) */}
+          {/* 사이즈 조절 */}
           <div
             onMouseDown={startResize}
             className="cursor-col-resize flex-shrink-0 relative group transition-all"
@@ -698,20 +741,17 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
               background: "linear-gradient(180deg, rgb(13 148 136 / 0.25) 0%, rgb(13 148 136 / 0.55) 50%, rgb(13 148 136 / 0.25) 100%)",
             }}
             title="드래그해서 좌우 폭 조절">
-            {/* 클릭 영역 확대 */}
             <div className="absolute inset-y-0 -left-2 -right-2" />
-            {/* 중앙 그립 */}
             <div className="absolute top-1/2 -translate-y-1/2 left-0 right-0 h-12 flex flex-col items-center justify-center gap-0.5 pointer-events-none">
               <span className="block w-0.5 h-1.5 rounded-full bg-white/80" />
               <span className="block w-0.5 h-1.5 rounded-full bg-white/80" />
               <span className="block w-0.5 h-1.5 rounded-full bg-white/80" />
             </div>
-            {/* 호버 시 더 진하게 */}
             <div className="absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity"
               style={{ background: "rgb(13 148 136)" }} />
           </div>
           
-          {/* 우측: 탭 - v1.2 포커스 시 테두리 강조 */}
+          {/* 우측: 탭 */}
           <div
             onMouseDown={() => setFocusedPane("right")}
             className="flex-1 flex flex-col min-w-0 transition-all"
@@ -720,7 +760,6 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
               outline: focusedPane === "right" ? `2px solid ${accentColor}` : "1px solid rgb(var(--c-border))",
               outlineOffset: -2,
             }}>
-            {/* 탭 헤더 */}
             <div className="border-b border-border flex items-center bg-surface2/30 overflow-x-auto">
               <TabBtn label="상세1" icon={Layers} active={tab === "detail2"} onClick={() => setTab("detail2")} fontSize={fontSize} />
               <TabBtn label="상세2" icon={Box} active={tab === "detail"} onClick={() => setTab("detail")} fontSize={fontSize} />
@@ -731,7 +770,13 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
               <TabBtn label="호출관계" icon={GitBranch} active={tab === "call_graph"} onClick={() => setTab("call_graph")} fontSize={fontSize}
                 badge={insights?.call_graph?.length} />
               <TabBtn label="요약" icon={BarChart3} active={tab === "summary"} onClick={() => setTab("summary")} fontSize={fontSize} />
-              {/* v1.5/1.8 - 우측 패널 우상단 펼침/접기 - 상세1에서만 의미 */}
+              {/* v3.24.5b - detail 로딩 인디케이터 */}
+              {detailLoadingSeq !== null && (
+                <span className="ml-2 flex items-center gap-1 text-muted" style={{ fontSize: fontSize - 2 }}>
+                  <span className="inline-block w-2 h-2 border-2 border-brand border-t-transparent rounded-full animate-spin" />
+                  detail #{detailLoadingSeq}...
+                </span>
+              )}
               {tab === "detail2" && (
                 <div className="ml-auto flex gap-1 pr-2 flex-shrink-0">
                   <button onClick={expandAllRight} disabled={!rightPreview.canExpand}
@@ -761,7 +806,10 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
                 </div>
               ))}
               {tab === "detail2" && (selectedOp ? (
-                <DetailGroupPanel op={selectedOp} operations={operations} fontSize={fontSize}
+                <DetailGroupPanel op={selectedOp}
+                  operations={operations} fontSize={fontSize}
+                  childrenBySeq={childrenBySeq}
+                  detailMap={detailMap}
                   jumpToOp={jumpToOp}
                   revealInLeftTree={revealInLeftTree}
                   cardOpenMap={cardOpenMap} setCardOpenMap={setCardOpenMap}
@@ -789,6 +837,81 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
         </div>
       )}
     </DraggableWindow>
+    
+    {/* v3.24.5e - 마커 검색 결과 = 독립 플로팅 창 (DraggableWindow 재사용) */}
+    {markerSearchOpen && markerResult && markerResult.total_matches > 0 && (
+      <DraggableWindow
+        storageKey="hierarchy3-marker"
+        title="마커 검색 결과"
+        subtitle={`${markerResult.query} · ${markerResult.total_matches}건 / ${markerResult.groups.length}컴포넌트`}
+        icon={Search}
+        onClose={() => setMarkerSearchOpen(false)}
+        defaultWidth={500}
+        defaultHeight={560}
+        zIndex={60}
+        noBackdrop
+      >
+        {(fontSize) => (
+          <div className="flex flex-col h-full" style={{ fontSize: `${fontSize}px` }}>
+            <div className="px-3 py-1.5 border-b border-border bg-amber-50/40 text-muted flex items-center gap-2"
+              style={{ fontSize: fontSize - 2 }}>
+              <span className="mono px-1.5 py-0.5 rounded text-white font-bold flex-shrink-0"
+                style={{ background: "rgb(245 158 11)", fontSize: fontSize - 2 }}>
+                {markerResult.query}
+              </span>
+              <span>결과를 클릭하면 좌측 트리에서 위치가 펼쳐지고 우측에 상세가 표시됩니다.</span>
+            </div>
+            <div className="overflow-y-auto flex-1 p-2 space-y-1">
+              {markerResult.groups.map(g => (
+                <button key={g.seq}
+                  onClick={() => {
+                    // v3.24.5e - 결과 클릭: 좌측 트리 펼침 + 우측 상세 (창은 그대로 유지)
+                    if (g.seq >= 0) {
+                      selectSeqWithHistory(g.seq);
+                      revealInLeftTree(g.seq);
+                    }
+                  }}
+                  className="w-full text-left px-2 py-1.5 rounded hover:bg-amber-50 border border-border transition-colors block"
+                  style={{ fontSize: fontSize - 1 }}>
+                  <div className="flex items-center gap-2">
+                    <span className="mono font-bold flex-shrink-0 px-1.5 py-0.5 rounded text-white"
+                      style={{ background: "rgb(245 158 11)", fontSize: fontSize - 2 }}>
+                      {g.match_count}
+                    </span>
+                    <span className="font-semibold truncate flex-1" title={g.operation_name || ""}>
+                      {displayOpName(g.operation_name)}
+                    </span>
+                    {g.depth !== undefined && g.depth >= 0 && (
+                      <span className="text-muted flex-shrink-0" style={{ fontSize: fontSize - 3 }}>
+                        d{g.depth}
+                      </span>
+                    )}
+                  </div>
+                  {g.java_class && (
+                    <div className="mono text-muted truncate mt-0.5 ml-1"
+                      style={{ fontSize: fontSize - 3 }} title={g.java_class}>
+                      {g.java_class.split(".").pop()}
+                    </div>
+                  )}
+                  {g.matches.slice(0, 2).map((m, i) => (
+                    <div key={i} className="mono text-muted truncate mt-0.5 ml-1"
+                      style={{ fontSize: fontSize - 3 }} title={m.snippet}>
+                      L{m.line_no} · {m.snippet}
+                    </div>
+                  ))}
+                  {g.matches.length > 2 && (
+                    <div className="text-muted mt-0.5 ml-1 italic" style={{ fontSize: fontSize - 3 }}>
+                      + {g.matches.length - 2}건 더
+                    </div>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </DraggableWindow>
+    )}
+    </>
   );
 }
 
@@ -814,25 +937,28 @@ function TabBtn({ label, icon: Icon, active, onClick, fontSize, badge }: any) {
 
 
 // =================================================================
-// 트리 노드 - 재귀
+// v3.24.5b - 트리 노드 (React.memo로 메모이즈)
+// 부모의 setState로 영향 안 받는 노드는 재렌더 안 함
 // =================================================================
-function TreeNodeView({ node, isLast, openMap, setOpenMap, selectedSeq, setSelectedSeq, highlightSeq, markerCountBySeq, search, fontSize }: {
+interface TreeNodeViewProps {
   node: TreeNode; isLast: boolean;
   openMap: Record<number, boolean>;
   setOpenMap: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
   selectedSeq: number | null;
   setSelectedSeq: (seq: number) => void;
   highlightSeq?: number | null;
-  markerCountBySeq?: Map<number, number>;  // v3.17 - 마커 검색 매칭 카운트
+  markerCountBySeq?: Map<number, number>;
   search: string; fontSize: number;
-}) {
+}
+
+const TreeNodeView = memo(function TreeNodeView(props: TreeNodeViewProps) {
+  const { node, isLast, openMap, setOpenMap, selectedSeq, setSelectedSeq,
+    highlightSeq, markerCountBySeq, search, fontSize } = props;
   const o = node.op;
   const open = !!openMap[o.seq];
   const hasChildren = node.children.length > 0;
   const isSelected = selectedSeq === o.seq;
-  // v2.4 - 좌측 트리 위치 강조 (selectedSeq와 별개, [상세1]에서 클릭으로만 변경)
   const isHighlighted = highlightSeq === o.seq && highlightSeq !== selectedSeq;
-  // v3.17 - 마커 매칭이 있는 노드는 호박색 음영
   const markerCount = markerCountBySeq?.get(o.seq) ?? 0;
   const hasMarker = markerCount > 0;
   const depth = o.depth;
@@ -935,7 +1061,6 @@ function TreeNodeView({ node, isLast, openMap, setOpenMap, selectedSeq, setSelec
           </span>
         )}
         
-        {/* v3.17 - 마커 검색 매칭 카운트 */}
         {hasMarker && (
           <span className="mono font-bold flex-shrink-0 px-1 rounded"
             style={{
@@ -972,13 +1097,19 @@ function TreeNodeView({ node, isLast, openMap, setOpenMap, selectedSeq, setSelec
       )}
     </div>
   );
-}
+});
 
 
 // =================================================================
-// 우측 - 상세 탭
+// 우측 - 상세2 탭
 // =================================================================
 function DetailPanel({ op, fontSize }: { op: Operation; fontSize: number }) {
+  // v3.24.5b - 카운트 vs 본문
+  const inCount = op.params_in?.length ?? op.params_in_count ?? 0;
+  const outCount = op.params_out?.length ?? op.params_out_count ?? 0;
+  const hasInBody = !!op.params_in;
+  const hasOutBody = !!op.params_out;
+  
   return (
     <div className="flex flex-col h-full overflow-hidden">
       <div className="px-3 py-2 border-b border-border bg-surface2/30">
@@ -1052,17 +1183,28 @@ function DetailPanel({ op, fontSize }: { op: Operation; fontSize: number }) {
           </div>
         </Section>
         
-        {/* v1.0 - 입력 LData (사진처럼 KEY/VALUE 표) */}
-        {op.params_in && op.params_in.length > 0 && (
-          <Section title={`입력 (LData IN) - ${op.params_in.length}건`} fontSize={fontSize}>
-            <LDataTable rows={op.params_in} fontSize={fontSize} accent="rgb(37 99 235)" />
+        {/* v3.24.5b - 본문 있을 때만 LDataTable, 없으면 카운트 표시 */}
+        {inCount > 0 && (
+          <Section title={`입력 (LData IN) - ${inCount}건${!hasInBody ? " (로딩 중...)" : ""}`} fontSize={fontSize}>
+            {hasInBody && op.params_in!.length > 0 ? (
+              <LDataTable rows={op.params_in!} fontSize={fontSize} accent="rgb(37 99 235)" />
+            ) : (
+              <div className="text-muted text-center py-4 italic" style={{ fontSize: fontSize - 1 }}>
+                로딩 중...
+              </div>
+            )}
           </Section>
         )}
         
-        {/* v1.0 - 출력 LData */}
-        {op.params_out && op.params_out.length > 0 && (
-          <Section title={`결과 (LData OUT) - ${op.params_out.length}건`} fontSize={fontSize}>
-            <LDataTable rows={op.params_out} fontSize={fontSize} accent="rgb(13 148 136)" />
+        {outCount > 0 && (
+          <Section title={`결과 (LData OUT) - ${outCount}건${!hasOutBody ? " (로딩 중...)" : ""}`} fontSize={fontSize}>
+            {hasOutBody && op.params_out!.length > 0 ? (
+              <LDataTable rows={op.params_out!} fontSize={fontSize} accent="rgb(13 148 136)" />
+            ) : (
+              <div className="text-muted text-center py-4 italic" style={{ fontSize: fontSize - 1 }}>
+                로딩 중...
+              </div>
+            )}
           </Section>
         )}
         
@@ -1081,9 +1223,6 @@ function DetailPanel({ op, fontSize }: { op: Operation; fontSize: number }) {
 }
 
 
-// v1.0 - LData IN/OUT 표 (DEVON 사진처럼 KEY | VALUE + 한글)
-// v2.6 - LMultiData 테이블 (상세 목록/히스토리)
-// label, columns, rows 받아서 진짜 표 형식으로 렌더
 function LMultiDataTable({ md, fontSize }: {
   md: { line_no: number; label: string; status: string;
     columns: string[]; columns_kr?: (string | null)[];
@@ -1098,7 +1237,6 @@ function LMultiDataTable({ md, fontSize }: {
   
   return (
     <div className="border border-border rounded overflow-hidden">
-      {/* 헤더: 라벨 + 행수 */}
       <div className="px-2 py-1 bg-surface2/40 flex items-center gap-2"
         style={{ fontSize: fontSize - 1 }}>
         <span className="font-semibold mono" style={{ color: accent }}>{md.label}</span>
@@ -1108,7 +1246,6 @@ function LMultiDataTable({ md, fontSize }: {
         </span>
         <span className="ml-auto text-muted mono" style={{ fontSize: fontSize - 3 }}>L{md.line_no}</span>
       </div>
-      {/* 테이블 */}
       {rows.length > 0 ? (
         <div className="overflow-x-auto">
           <table className="w-full" style={{ fontSize: fontSize - 1 }}>
@@ -1157,7 +1294,6 @@ function LMultiDataTable({ md, fontSize }: {
 }
 
 
-// v1.1 - LData IN/OUT 표 + 정렬 기능 (KEY/한글/VALUE 클릭 시 정렬)
 function LDataTable({ rows, fontSize, accent }: { rows: any[]; fontSize: number; accent: string }) {
   const [sortKey, setSortKey] = useState<"none" | "name" | "name_kr" | "value">("none");
   const [sortAsc, setSortAsc] = useState(true);
@@ -1246,31 +1382,28 @@ function LDataTable({ rows, fontSize, accent }: { rows: any[]; fontSize: number;
 
 
 // =================================================================
-// 우측 - 핫스팟 탭
+// v3.24.5b - 우측 상세1 그룹뷰 (childrenBySeq + detailMap 사용)
 // =================================================================
-// =================================================================
-// v1.1/1.2 - 우측 [상세2] 그룹 펼친 뷰
-// 선택 op + 모든 자손을 카드 형태로 펼침. 카드별 묶음 +/− + 외부 expandAll 연동.
-// =================================================================
-function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree, cardOpenMap, setCardOpenMap,
+function DetailGroupPanel({ op, operations, fontSize, childrenBySeq, detailMap,
+  jumpToOp, revealInLeftTree, cardOpenMap, setCardOpenMap,
   treeFolderMap, setTreeFolderMap, markerResult }:
   { op: Operation; operations: Operation[]; fontSize: number;
+    childrenBySeq: Map<number, Operation[]>;
+    detailMap: Map<number, OperationDetail>;
     jumpToOp: (seq: number) => void;
     revealInLeftTree: (seq: number) => void;
     cardOpenMap: Record<number, {java: boolean; in: boolean; out: boolean; sql: boolean}>;
     setCardOpenMap: React.Dispatch<React.SetStateAction<Record<number, any>>>;
     treeFolderMap: Record<number, boolean>;
     setTreeFolderMap: React.Dispatch<React.SetStateAction<Record<number, boolean>>>;
-    markerResult?: any;  // v3.17 - 마커 검색 결과 (있을 때만 매칭 라인 박스 표시)
+    markerResult?: any;
   }) {
   
-  // 선택 op + 모든 자손 (depth 순서)
+  // v3.24.5b - childrenBySeq 사용 (operations.filter 안 함)
   const groupOps = useMemo(() => {
     const result: Operation[] = [op];
-    const childrenOf = (parentSeq: number): Operation[] =>
-      operations.filter(o => o.parent_seq === parentSeq);
     function collect(parent: Operation) {
-      const kids = childrenOf(parent.seq);
+      const kids = childrenBySeq.get(parent.seq) || [];
       for (const k of kids) {
         result.push(k);
         collect(k);
@@ -1278,33 +1411,27 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
     }
     collect(op);
     return result;
-  }, [op, operations]);
+  }, [op, childrenBySeq]);
   
-  // 그룹 통계
-  const totalIn = groupOps.reduce((s, o) => s + (o.params_in?.length || 0), 0);
-  const totalOut = groupOps.reduce((s, o) => s + (o.params_out?.length || 0), 0);
+  // v3.24.5b - 카운트 합산 (params_in_count 우선, 없으면 본문 length)
+  const totalIn = groupOps.reduce((s, o) => s + (o.params_in_count ?? o.params_in?.length ?? 0), 0);
+  const totalOut = groupOps.reduce((s, o) => s + (o.params_out_count ?? o.params_out?.length ?? 0), 0);
   const totalSql = groupOps.reduce((s, o) => s + (o.related_queries?.length || 0), 0);
   const totalMs = groupOps.reduce((s, o) => s + (o.duration_ms || 0), 0);
   
-  // v1.9 - 카드 기본 상태: 모두 닫힘 (이전엔 첫 카드만 IN/OUT 자동 펼침)
   function getCardState(seq: number, _isFirst: boolean) {
     return cardOpenMap[seq] ?? {
-      java: false,
-      in: false,
-      out: false,
-      sql: false,
+      java: false, in: false, out: false, sql: false,
     };
   }
   
   function setCardField(seq: number, isFirst: boolean, field: "java" | "in" | "out" | "sql", val: boolean) {
     setCardOpenMap(prev => {
-      // prev에서 직접 읽음 - 연속 호출 시 race condition 방지
       const cur = prev[seq] ?? { java: false, in: false, out: false, sql: false };
       return { ...prev, [seq]: { ...cur, [field]: val } };
     });
   }
   
-  // 카드 묶음 모두 펼침/접기
   function setCardAll(seq: number, val: boolean) {
     setCardOpenMap(prev => ({
       ...prev,
@@ -1317,7 +1444,6 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
     return s.java && s.in && s.out && s.sql;
   }
   
-  // v3.17 - 그룹(부모+자손) 안의 마커 매칭 라인 모음
   const markerMatchesInGroup = useMemo(() => {
     if (!markerResult || !markerResult.groups) return null;
     const seqsInGroup = new Set(groupOps.map(o => o.seq));
@@ -1340,7 +1466,6 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
   
   return (
     <div className="p-3 space-y-3">
-      {/* v1.6 - 그룹 헤더: 모든 정보를 한 줄로 (공간 절약) */}
       <div className="border border-brand/40 bg-brand/[0.04] rounded-lg px-3 py-2 flex items-center gap-3 flex-wrap">
         <Layers size={fontSize + 1} className="text-brand flex-shrink-0" />
         <span className="font-bold flex-shrink-0" style={{ fontSize: fontSize + 1 }}>
@@ -1351,7 +1476,6 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
           style={{ background: "rgb(13 148 136)", color: "white", fontSize: fontSize - 3 }}>
           {groupOps.length}개
         </span>
-        {/* 통계 - 같은 줄 우측 */}
         <span className="text-muted flex-shrink-0" style={{ fontSize: fontSize - 1 }}>·</span>
         <span style={{ fontSize: fontSize - 1 }}>
           <span className="text-muted">입력 </span><strong>{totalIn}</strong>
@@ -1365,13 +1489,8 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
         <span style={{ fontSize: fontSize - 1 }}>
           <span className="text-muted">실행 </span><strong>{totalMs}ms</strong>
         </span>
-        <span className="ml-auto text-muted truncate" style={{ fontSize: fontSize - 3 }}
-          title="좌측 [▶/▼]로 자식 묶음 펼침 · 각 카드 우측 [펼침/접기] · 패널 우상단 [모두 펼침/접기]로 전체 일괄">
-          💡 [▶/▼] 자식 · 카드 [펼침] · 우상단 [모두]
-        </span>
       </div>
       
-      {/* v3.17 - 마커 검색 매칭 라인 (이 그룹 안에 있는 것만) */}
       {markerMatchesInGroup && (
         <div className="rounded-lg border-2 px-3 py-2"
           style={{
@@ -1431,12 +1550,10 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
         </div>
       )}
       
-      {/* v1.3 - 폴더 트리 구조 (윈도우 탐색기 스타일).
-          부모 카드 옆 [▶/▼]로 자식 묶음 펼치기/접기.
-          treeFolderMap: 어떤 op의 자식들을 펼쳤는지 */}
       <FolderCard
         op={op}
-        operations={operations}
+        childrenBySeq={childrenBySeq}
+        detailMap={detailMap}
         fontSize={fontSize}
         jumpToOp={jumpToOp}
         revealInLeftTree={revealInLeftTree}
@@ -1453,26 +1570,34 @@ function DetailGroupPanel({ op, operations, fontSize, jumpToOp, revealInLeftTree
 }
 
 
-// v1.3 - 폴더 트리 카드 (재귀)
-// 부모 카드 좌측에 ▶/▼ 토글, 그 아래 자식들 들여쓰기
-function FolderCard({ op, operations, fontSize, jumpToOp, revealInLeftTree,
+// v3.24.5b - childrenBySeq + detailMap 사용
+function FolderCard({ op, childrenBySeq, detailMap, fontSize, jumpToOp, revealInLeftTree,
   getCardState, setCardField, setCardAll, isCardAllOpen,
   treeFolderMap, setTreeFolderMap, isFirst }: any) {
   
-  const children = operations.filter((o: Operation) => o.parent_seq === op.seq);
+  const children = childrenBySeq.get(op.seq) || [];
   const hasChildren = children.length > 0;
-  // 폴더 펼침 상태 (기본: 루트만 펼침, 하위는 닫힘)
-  // v1.9 - 폴더 기본 닫힘 (이전엔 루트만 자동 펼침)
   const folderOpen = treeFolderMap[op.seq] ?? false;
   
   function toggleFolder() {
     setTreeFolderMap((prev: any) => ({ ...prev, [op.seq]: !folderOpen }));
   }
   
+  // v3.24.5b - detail 합성
+  const detail = detailMap.get(op.seq);
+  const opWithDetail: Operation = detail ? {
+    ...op,
+    params_in: detail.params_in,
+    params_out: detail.params_out,
+    json_values: detail.json_values,
+    multidata: detail.multidata,
+    related_queries: detail.related_queries_full && detail.related_queries_full.length > 0
+      ? detail.related_queries_full : op.related_queries,
+  } : op;
+  
   return (
     <div>
       <div className="flex items-start gap-1">
-        {/* 폴더 토글 [▶/▼] - 자식 있을 때만 */}
         <button onClick={toggleFolder}
           disabled={!hasChildren}
           className={`mt-2 flex-shrink-0 w-5 h-5 rounded-sm flex items-center justify-center transition-colors ${
@@ -1485,10 +1610,10 @@ function FolderCard({ op, operations, fontSize, jumpToOp, revealInLeftTree,
           {hasChildren ? (folderOpen ? "▼" : "▶") : ""}
         </button>
         
-        {/* 본 카드 */}
         <div className="flex-1 min-w-0">
           <OpGroupCard
-            op={op}
+            op={opWithDetail}
+            detailLoaded={!!detail}
             fontSize={fontSize}
             jumpToOp={jumpToOp}
             revealInLeftTree={revealInLeftTree}
@@ -1503,14 +1628,14 @@ function FolderCard({ op, operations, fontSize, jumpToOp, revealInLeftTree,
         </div>
       </div>
       
-      {/* v2.5 - 자식 카드 묶음 (사각형 박스로 강조) */}
       {hasChildren && folderOpen && (
         <div className="mt-2 ml-4 rounded-lg border border-brand/40 bg-brand/[0.03] p-2 space-y-2">
           {children.map((child: Operation) => (
             <FolderCard
               key={child.seq}
               op={child}
-              operations={operations}
+              childrenBySeq={childrenBySeq}
+              detailMap={detailMap}
               fontSize={fontSize}
               jumpToOp={jumpToOp}
               revealInLeftTree={revealInLeftTree}
@@ -1530,8 +1655,8 @@ function FolderCard({ op, operations, fontSize, jumpToOp, revealInLeftTree,
 }
 
 
-function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField, setCardAll, allOpen, childrenCount, folderOpen, onToggleFolder }:
-  { op: Operation; fontSize: number;
+function OpGroupCard({ op, detailLoaded, fontSize, jumpToOp, revealInLeftTree, state, setField, setCardAll, allOpen, childrenCount, folderOpen, onToggleFolder }:
+  { op: Operation; detailLoaded: boolean; fontSize: number;
     jumpToOp: (seq: number) => void;
     revealInLeftTree: (seq: number) => void;
     state: {java: boolean; in: boolean; out: boolean; sql: boolean};
@@ -1542,18 +1667,17 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
     folderOpen?: boolean;
     onToggleFolder?: () => void; }) {
   
-  const inCount = op.params_in?.length || 0;
-  const outCount = op.params_out?.length || 0;
+  // v3.24.5b - 카운트는 슬림 응답에서 (op.params_in_count) 우선
+  const inCount = op.params_in_count ?? op.params_in?.length ?? 0;
+  const outCount = op.params_out_count ?? op.params_out?.length ?? 0;
   const sqlCount = op.related_queries?.length || 0;
   
-  // v2.3 - SQL이 1건이면 마운트 시 자동 펼침 (한 번만 - 사용자가 닫으면 그대로 유지)
   const autoOpenedRef = useRef(false);
   useEffect(() => {
     if (!autoOpenedRef.current && sqlCount === 1 && !state.sql) {
       setField("sql", true);
       autoOpenedRef.current = true;
     }
-    // sqlCount 의존성만 - state.sql 변화엔 재실행 X
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sqlCount]);
   
@@ -1564,7 +1688,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
   
   return (
     <div className="border border-border rounded-lg overflow-hidden bg-surface">
-      {/* 카드 헤더 */}
       <div className="px-3 py-2 bg-surface2/30 border-b border-border flex items-center gap-2 flex-wrap">
         <span className="px-1 rounded-sm flex-shrink-0 font-bold"
           style={{ background: domainColor + "22", color: domainColor, fontSize: fontSize - 3,
@@ -1576,10 +1699,9 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         ) : op.result_status === "false" ? (
           <XCircle size={fontSize} className="text-danger flex-shrink-0" />
         ) : null}
-        {/* v2.0 - 클릭 시 좌측 트리에만 위치 표시 (우측은 그대로) */}
         <button onClick={() => revealInLeftTree(op.seq)}
           className="font-bold hover:underline truncate" style={{ fontSize: fontSize + 1 }}
-          title="좌측 트리에서 이 노드 위치 표시 (우측 화면은 그대로)">
+          title="좌측 트리에서 이 노드 위치 표시">
           {displayOpName(op.operation_name)}
         </button>
         {op.component && (
@@ -1588,7 +1710,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
             · {op.component}
           </span>
         )}
-        {/* v1.3/v2.5 - 자식 수 (있을 때) - 동적 ▶/▼ + 클릭 시 폴더 토글 */}
         {childrenCount && childrenCount > 0 && (
           onToggleFolder ? (
             <button onClick={onToggleFolder}
@@ -1609,6 +1730,14 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
             </span>
           )
         )}
+        {/* v3.24.5b - detail 로딩 표시 */}
+        {!detailLoaded && (inCount > 0 || outCount > 0) && (
+          <span className="text-muted flex items-center gap-1 flex-shrink-0" style={{ fontSize: fontSize - 3 }}
+            title="LData 본문 로딩 중">
+            <span className="inline-block w-2 h-2 border border-muted border-t-transparent rounded-full animate-spin" />
+            로딩
+          </span>
+        )}
         {op.duration_ms !== null && (
           <span className="ml-auto tabular-nums font-bold flex-shrink-0"
             style={{
@@ -1619,7 +1748,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
             {op.duration_ms}ms
           </span>
         )}
-        {/* v1.3 - 펼침/접기 텍스트 버튼 (자기 4섹션 일괄) */}
         <button onClick={() => setCardAll(!allOpen)}
           className="flex-shrink-0 px-2 py-0.5 rounded-sm border border-border hover:bg-brand hover:text-white hover:border-brand transition-colors font-semibold"
           style={{ fontSize: fontSize - 2 }}
@@ -1628,7 +1756,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         </button>
       </div>
       
-      {/* 풀 경로 */}
       {op.logical_path && (
         <div className="px-3 py-1 border-b border-border/40 mono text-muted break-all"
           style={{ fontSize: fontSize - 2 }}>
@@ -1637,7 +1764,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         </div>
       )}
       
-      {/* 자바 구현 토글 */}
       {(op.java_class || op.java_method) && (
         <FoldRow
           label="자바 구현"
@@ -1651,20 +1777,17 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         </FoldRow>
       )}
       
-      {/* v1.3/v2.2 - LData 입력+결과 한 줄, 둘 중 하나 클릭 시 둘 다 토글 (쌍으로 동작) */}
       {(() => {
-        const ldataOpen = state.in || state.out;  // 둘 중 하나라도 열려있으면 열림
+        const ldataOpen = state.in || state.out;
         const hasAny = inCount > 0 || outCount > 0;
         const toggleBoth = () => {
           if (!hasAny) return;
           const next = !ldataOpen;
-          // 데이터 있는 쪽만 켜고 끄기
           setField("in", next && inCount > 0);
           setField("out", next && outCount > 0);
         };
         return (
           <div className="border-t border-border/40 grid grid-cols-2 divide-x divide-border/40">
-            {/* IN - 클릭 시 둘 다 토글 */}
             <button
               onClick={hasAny ? toggleBoth : undefined}
               disabled={!hasAny}
@@ -1688,7 +1811,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
                 {inCount}개
               </span>
             </button>
-            {/* OUT - 동일 토글 */}
             <button
               onClick={hasAny ? toggleBoth : undefined}
               disabled={!hasAny}
@@ -1716,23 +1838,35 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         );
       })()}
       
-      {/* v2.4 - IN/OUT 표 영역: 항상 2열로 빈 칸 유지 (한쪽 0개여도 자리 보존) */}
+      {/* v3.24.5b - detail 도착 후에만 LDataTable 표시 */}
       {(state.in || state.out) && (inCount > 0 || outCount > 0) && (
         <div className="grid grid-cols-2 divide-x divide-border/40 border-t border-border/40">
-          {/* IN 칸 */}
           <div className="px-3 py-2">
             {inCount > 0 ? (
-              <LDataTable rows={op.params_in!} fontSize={fontSize} accent="rgb(37 99 235)" />
+              op.params_in && op.params_in.length > 0 ? (
+                <LDataTable rows={op.params_in} fontSize={fontSize} accent="rgb(37 99 235)" />
+              ) : (
+                <div className="text-muted text-center py-4 italic flex items-center justify-center gap-2" style={{ fontSize: fontSize - 1 }}>
+                  <span className="inline-block w-3 h-3 border-2 border-brand border-t-transparent rounded-full animate-spin" />
+                  로딩 중...
+                </div>
+              )
             ) : (
               <div className="text-muted text-center py-4 italic" style={{ fontSize: fontSize - 1 }}>
                 입력 없음
               </div>
             )}
           </div>
-          {/* OUT 칸 */}
           <div className="px-3 py-2">
             {outCount > 0 ? (
-              <LDataTable rows={op.params_out!} fontSize={fontSize} accent="rgb(13 148 136)" />
+              op.params_out && op.params_out.length > 0 ? (
+                <LDataTable rows={op.params_out} fontSize={fontSize} accent="rgb(13 148 136)" />
+              ) : (
+                <div className="text-muted text-center py-4 italic flex items-center justify-center gap-2" style={{ fontSize: fontSize - 1 }}>
+                  <span className="inline-block w-3 h-3 border-2 border-brand border-t-transparent rounded-full animate-spin" />
+                  로딩 중...
+                </div>
+              )
             ) : (
               <div className="text-muted text-center py-4 italic" style={{ fontSize: fontSize - 1 }}>
                 결과 없음
@@ -1742,7 +1876,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         </div>
       )}
       
-      {/* v2.6 - LMultiData (표 데이터, 상세 히스토리) - LData 바로 아래 */}
       {op.multidata && op.multidata.length > 0 && (
         <FoldRow
           label="LData 상세목록"
@@ -1759,7 +1892,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         </FoldRow>
       )}
       
-      {/* v1.4 - JSON VALUE 라인 (있을 때만) */}
       {op.json_values && op.json_values.length > 0 && (
         <FoldRow
           label="JSON 값"
@@ -1779,7 +1911,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
         </FoldRow>
       )}
       
-      {/* SQL 토글 */}
       <FoldRow
         label="관련 SQL"
         countLabel={`${sqlCount}건`}
@@ -1799,7 +1930,6 @@ function OpGroupCard({ op, fontSize, jumpToOp, revealInLeftTree, state, setField
 }
 
 
-// 접기/펼치기 행 - 닫혔을 땐 카운트 표시, 열렸을 땐 children
 function FoldRow({ label, countLabel, countColor, summary, open, onToggle, fontSize, disabled, children }: {
   label: string; countLabel?: string; countColor?: string;
   summary?: React.ReactNode;
@@ -1933,9 +2063,6 @@ function HotspotsPanel({ insights, jumpToOp, fontSize }: any) {
 }
 
 
-// =================================================================
-// 우측 - N+1 탭
-// =================================================================
 function NPlusOnePanel({ insights, operations, jumpToOp, fontSize }: any) {
   return (
     <div className="p-3 space-y-3">
@@ -1954,7 +2081,6 @@ function NPlusOnePanel({ insights, operations, jumpToOp, fontSize }: any) {
       ) : (
         <div className="space-y-2">
           {insights.n_plus_1.map((n: any, i: number) => {
-            // 해당 컴포넌트의 모든 호출 위치
             const callSites = operations.filter((o: any) =>
               o.operation_name === n.operation_name && o.java_method === n.java_method
             );
@@ -1988,10 +2114,6 @@ function NPlusOnePanel({ insights, operations, jumpToOp, fontSize }: any) {
 }
 
 
-// =================================================================
-// 우측 - 호출관계 탭 (v0.98 - DEVON 분석기 흡수)
-// 누가 이 컴포넌트를 부르는지(callers) / 이 컴포넌트가 누구를 부르는지(callees)
-// =================================================================
 function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
   const [selectedName, setSelectedName] = useState<string | null>(
     insights.call_graph && insights.call_graph.length > 0 ? insights.call_graph[0].name : null
@@ -2014,7 +2136,6 @@ function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
   
   return (
     <div className="flex h-full">
-      {/* 좌측: 컴포넌트 목록 */}
       <div className="border-r border-border flex flex-col" style={{ width: "45%" }}>
         <div className="p-2 border-b border-border bg-surface2/30">
           <div className="flex items-center gap-1.5 mb-1.5">
@@ -2055,7 +2176,6 @@ function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
         </div>
       </div>
       
-      {/* 우측: 선택 컴포넌트 상세 */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
         {!selected ? (
           <div className="text-center text-muted py-8">컴포넌트를 선택하세요</div>
@@ -2068,7 +2188,6 @@ function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
               </div>
             </div>
             
-            {/* Callers - 이 컴포넌트를 호출하는 곳 */}
             <div>
               <div className="flex items-center gap-1.5 mb-1.5 pb-1 border-b border-border/40">
                 <span className="text-muted" style={{ fontSize: fontSize - 1 }}>←</span>
@@ -2093,7 +2212,6 @@ function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
               )}
             </div>
             
-            {/* Callees - 이 컴포넌트가 호출하는 곳 */}
             <div>
               <div className="flex items-center gap-1.5 mb-1.5 pb-1 border-b border-border/40">
                 <span className="text-muted" style={{ fontSize: fontSize - 1 }}>→</span>
@@ -2118,7 +2236,6 @@ function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
               )}
             </div>
             
-            {/* 실제 호출 위치 - 트리로 점프 */}
             {callSites.length > 0 && (
               <div>
                 <div className="flex items-center gap-1.5 mb-1.5 pb-1 border-b border-border/40">
@@ -2146,16 +2263,12 @@ function CallGraphPanel({ insights, operations, jumpToOp, fontSize }: any) {
 }
 
 
-// =================================================================
-// 우측 - 요약 탭
-// =================================================================
 function SummaryPanel({ insights, jumpToOp, fontSize }: any) {
   const maxDomainCount = Math.max(...insights.domain_stats.map((d: any) => d.count), 1);
   const maxDepthCount = Math.max(...insights.depth_stats.map((d: any) => d.count), 1);
   
   return (
     <div className="p-3 space-y-3">
-      {/* 거래 요약 */}
       <Section title="거래 요약" fontSize={fontSize} icon={BarChart3}>
         <div className="grid grid-cols-2 gap-2">
           <Stat label="총 컴포넌트" value={insights.summary.total_operations} fontSize={fontSize} />
@@ -2170,7 +2283,6 @@ function SummaryPanel({ insights, jumpToOp, fontSize }: any) {
         </div>
       </Section>
       
-      {/* 도메인 분포 */}
       <Section title="도메인 분포" fontSize={fontSize}>
         <div className="space-y-1">
           {insights.domain_stats.map((d: any) => {
@@ -2202,7 +2314,6 @@ function SummaryPanel({ insights, jumpToOp, fontSize }: any) {
         </div>
       </Section>
       
-      {/* 깊이 분포 */}
       <Section title="호출 깊이 분포" fontSize={fontSize}>
         <div className="space-y-1">
           {insights.depth_stats.map((d: any) => (
@@ -2221,7 +2332,6 @@ function SummaryPanel({ insights, jumpToOp, fontSize }: any) {
         </div>
       </Section>
       
-      {/* 실패 노드 */}
       {insights.failures.length > 0 && (
         <Section title={`실패 (${insights.failures.length})`} fontSize={fontSize} icon={AlertTriangle}>
           <div className="space-y-1">
@@ -2245,9 +2355,6 @@ function SummaryPanel({ insights, jumpToOp, fontSize }: any) {
 }
 
 
-// =================================================================
-// 헬퍼들
-// =================================================================
 function Section({ title, children, fontSize, icon: Icon }: any) {
   return (
     <div>

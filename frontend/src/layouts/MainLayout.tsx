@@ -314,6 +314,8 @@ export default function MainLayout() {
                 <TreeLeaf to="/admin/users" icon={Users} label="사용자 관리" depth={1} />
                 <TreeLeaf to="/admin/audit" icon={FileText} label="감사 로그" depth={1} />
                 <TreeLeaf to="/admin/logs" icon={ScrollText} label="시스템 로그" depth={1} />
+                {/* v3.25.0 - 시스템 설정 (Ollama/AI 관리 등) */}
+                <TreeLeaf to="/admin/system-settings" icon={Settings} label="시스템 설정" depth={1} />
               </TreeBranch>
             )}
 

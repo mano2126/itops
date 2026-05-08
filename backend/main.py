@@ -359,6 +359,7 @@ from api import (
     circuit_router, import_router, audit_router,
     security_router, auto_collect_router,
     data_model_router, debug_log_router,
+    system_settings_router, advisor_router,  # v3.25.0
 )
 
 
@@ -407,6 +408,30 @@ async def lifespan(app: FastAPI):
     from core.migrations import run_migrations
     run_migrations(engine)
     ensure_initial_admin()
+    
+    # v3.25.0 - 신규 테이블 (system_settings, advisor_findings, advisor_feedback,
+    # advisor_usage_stats) + 초기 설정값 자동 등록
+    try:
+        from core.database import Base
+        from models import SystemSetting, DEFAULT_SETTINGS  # 신규 import 트리거
+        Base.metadata.create_all(bind=engine)  # 누락 테이블만 생성 (있으면 skip)
+        # 초기 설정값 insert
+        with SessionLocal() as _db:
+            existing = {s.key for s in _db.query(SystemSetting).all()}
+            added = 0
+            for d in DEFAULT_SETTINGS:
+                if d["key"] not in existing:
+                    _db.add(SystemSetting(
+                        key=d["key"], value=d["value"], description=d["description"],
+                    ))
+                    added += 1
+            if added:
+                _db.commit()
+                print(f"✅ v3.25.0 system_settings 초기값 {added}건 등록")
+            else:
+                print(f"✅ v3.25.0 신규 테이블 확인 완료 (system_settings 기존)")
+    except Exception as e:
+        print(f"⚠️ v3.25.0 마이그레이션 실패: {e}")
 
     # SSK DB 초기화 (SSK 백엔드의 startup 이벤트에 해당)
     try:
@@ -745,6 +770,9 @@ app.include_router(auto_collect_router.router)
 app.include_router(data_model_router.router)
 app.include_router(debug_log_router.router)
 app.include_router(debug_log_router.dict_router)  # v0.99 - 디버그 사전
+# v3.25.0 - AI 분석 + 시스템 설정
+app.include_router(system_settings_router.router)
+app.include_router(advisor_router.router)
 
 
 # ============================================================

@@ -10,12 +10,12 @@
  *  5. 에러 클릭 시 해당 위치(line)로 스크롤
  */
 import { useEffect, useState, useCallback, useRef } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams, useNavigate } from "react-router-dom";
 import {
   Upload, Search, RefreshCw, FileText, AlertCircle, Database,
   UserCheck, Trash2, Bug, Network, Code, X, Plus, ArrowUpDown,
   ArrowUp, ArrowDown, GitBranch, ListTree, Activity, Layers,
-  ChevronDown, ChevronRight
+  ChevronDown, ChevronRight, Brain, Sparkles
 } from "lucide-react";
 import api from "../../api/client";
 import { copyToClipboard } from "../../utils/clipboardUtils";
@@ -33,6 +33,44 @@ type SortKey = "uploaded_at" | "uploaded_by" | "trade_date" | "filename" | "serv
 export default function DebugWorkspace() {
   const me = useApp(s => s.user);
   const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();  // v3.25.0 - AI 분석 화면으로 이동
+  
+  // v3.25.2 - 좌측 패널 폭 (드래그 + localStorage 영구 저장)
+  const [leftWidth, setLeftWidth] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem("debug-workspace.leftWidth");
+      if (saved) {
+        const v = parseInt(saved);
+        if (v >= 280 && v <= 800) return v;
+      }
+    } catch {}
+    return 420;  // 기본값 (260 → 420)
+  });
+  useEffect(() => {
+    try { localStorage.setItem("debug-workspace.leftWidth", String(leftWidth)); } catch {}
+  }, [leftWidth]);
+  
+  // 드래그 핸들러
+  const draggingRef = useRef<{ startX: number; origW: number } | null>(null);
+  const onLeftResizeStart = useCallback((e: React.MouseEvent) => {
+    draggingRef.current = { startX: e.clientX, origW: leftWidth };
+    e.preventDefault();
+  }, [leftWidth]);
+  useEffect(() => {
+    function onMove(e: MouseEvent) {
+      if (!draggingRef.current) return;
+      const d = draggingRef.current;
+      const next = Math.max(280, Math.min(800, d.origW + e.clientX - d.startX));
+      setLeftWidth(next);
+    }
+    function onUp() { draggingRef.current = null; }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
   
   // 좌측
   const [files, setFiles] = useState<any[]>([]);
@@ -322,18 +360,39 @@ export default function DebugWorkspace() {
   }
 
   // v0.97 - 다중 체크 + 일괄 삭제
+  // v3.25.6 - 백엔드 batch API로 1번 호출 (이전: 1건씩 직렬 호출 → 100MB+ N개면 매우 느림)
   async function deleteCheckedFiles() {
     const ids = Array.from(checkedIds);
     if (ids.length === 0) return;
     if (!confirm(`선택한 ${ids.length}건의 디버그 로그를 삭제하시겠습니까?`)) return;
-    for (const id of ids) {
-      try { await api.delete(`/debug-logs/${id}`); } catch {}
-      phase3CacheRef.current.delete(id);
-      phase2CacheRef.current.delete(id);
+    
+    try {
+      // batch-delete - 한 번의 API 호출로 모두 삭제 (백엔드에서 트랜잭션 처리)
+      const { data } = await api.post(
+        "/debug-logs/batch-delete",
+        { file_ids: ids },
+        { timeout: 300000 }  // 5분 (큰 파일 cascade 삭제는 시간 걸림)
+      );
+      
+      // 캐시 정리
+      ids.forEach(id => {
+        phase3CacheRef.current.delete(id);
+        phase2CacheRef.current.delete(id);
+      });
+      
+      // 결과 안내
+      const deleted = data?.deleted_count ?? ids.length;
+      const skipped = data?.skipped_count ?? 0;
+      if (skipped > 0) {
+        alert(`${deleted}건 삭제 완료, ${skipped}건 권한 없어 건너뜀.`);
+      }
+      
+      if (selectedId !== null && checkedIds.has(selectedId)) setSelectedId(null);
+      setCheckedIds(new Set());
+      loadFiles();
+    } catch (e: any) {
+      alert(`일괄 삭제 실패: ${e?.response?.data?.detail || e?.message}`);
     }
-    if (selectedId !== null && checkedIds.has(selectedId)) setSelectedId(null);
-    setCheckedIds(new Set());
-    loadFiles();
   }
   
   function toggleChecked(id: number) {
@@ -506,16 +565,20 @@ export default function DebugWorkspace() {
         </button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-2">
+      {/* v3.25.2 - 좌측 폭 드래그 가능 (260 → 420 default, 280~800 범위) */}
+      <div className="lg:flex gap-2 relative" style={{ display: "flex" }}>
         {/* ============================================================ */}
         {/* 좌측 - 7번: "Debug 진행" - v0.98 카드 전체 드래그앤드롭 */}
         {/* ============================================================ */}
         <div {...cardDropProps}
-          className="card overflow-hidden flex flex-col relative" style={{
+          style={{
+            width: `${leftWidth}px`,  // v3.25.2 - 동적 폭
+            flexShrink: 0,
             maxHeight: "calc(100vh - 180px)",
             outline: cardDragging ? "2px dashed rgb(13 148 136)" : "none",
             outlineOffset: -2,
-          }}>
+          }}
+          className="card overflow-hidden flex flex-col relative">
           {cardDragging && (
             <div className="absolute inset-0 z-20 bg-brand/10 backdrop-blur-sm flex items-center justify-center pointer-events-none">
               <div className="bg-surface border-2 border-brand rounded-lg p-6 text-center">
@@ -567,19 +630,29 @@ export default function DebugWorkspace() {
               </button>
             </div>
             
-            {/* v0.97 - 내 것만 보기 + 자기 파일 있을 때 일괄 작업 컨트롤 */}
-            {showMine && files.some(f => f.is_mine) && (() => {
-              const myIds = files.filter(f => f.is_mine).map(f => f.id);
-              const allChecked = myIds.length > 0 && myIds.every(id => checkedIds.has(id));
-              const someChecked = myIds.some(id => checkedIds.has(id));
+            {/* v0.97 + v3.25.6 - 일괄 작업 컨트롤 (admin도 보임) */}
+            {(() => {
+              // v3.25.6 - 삭제 가능한 파일들 (본인 + admin이면 전부)
+              const deletableFiles = files.filter(f =>
+                me && (f.uploaded_by === me.user_id || me.role === "ADMIN")
+              );
+              if (deletableFiles.length === 0) return null;
+              
+              const deletableIds = deletableFiles.map(f => f.id);
+              const allChecked = deletableIds.length > 0 && deletableIds.every(id => checkedIds.has(id));
+              const someChecked = deletableIds.some(id => checkedIds.has(id));
               return (
                 <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-border/40">
                   <label className="flex items-center gap-1 cursor-pointer text-[10px]">
                     <input type="checkbox" checked={allChecked}
                       ref={el => { if (el) el.indeterminate = someChecked && !allChecked; }}
-                      onChange={() => toggleAllChecked(myIds)}
+                      onChange={() => toggleAllChecked(deletableIds)}
                       className="cursor-pointer" />
-                    <span className="text-muted">전체 선택</span>
+                    <span className="text-muted">
+                      전체 선택
+                      {me?.role === "ADMIN" && deletableFiles.length !== files.filter(f => f.is_mine).length
+                        ? ` (전체 ${deletableFiles.length}건)` : ""}
+                    </span>
                   </label>
                   {checkedIds.size > 0 && (
                     <button onClick={deleteCheckedFiles}
@@ -671,7 +744,8 @@ export default function DebugWorkspace() {
                       }}>
                       {/* 줄1: 체크박스 + 파일명 + 배지 + 삭제 */}
                       <div className="flex items-center gap-1 mb-0.5">
-                        {f.is_mine && (
+                        {/* v3.25.6 - admin도 체크박스 보이도록 (이전: f.is_mine만) */}
+                        {canDelete && (
                           <input type="checkbox"
                             checked={checked}
                             onChange={() => toggleChecked(f.id)}
@@ -746,9 +820,23 @@ export default function DebugWorkspace() {
           </div>
         </div>
 
+        {/* v3.25.2 - 좌/우 사이 드래그 핸들 (4px wide) */}
+        <div
+          onMouseDown={onLeftResizeStart}
+          className="hidden lg:block flex-shrink-0 cursor-ew-resize transition-colors hover:bg-brand/30"
+          style={{
+            width: 4,
+            background: "rgb(var(--c-border))",
+            position: "relative",
+          }}
+          title="드래그하여 좌측 폭 조정 (저장됨)">
+          <div className="absolute inset-y-0 -left-1 -right-1" />
+        </div>
+
         {/* ============================================================ */}
-        {/* 우측 - 분석 결과 */}
+        {/* 우측 - 분석 결과 (v3.25.2: flex 1로 나머지 차지) */}
         {/* ============================================================ */}
+        <div className="flex-1 min-w-0">
         {!file ? (
           <div className="card p-8 flex items-center justify-center text-center">
             <div className="text-muted text-xs">
@@ -808,6 +896,18 @@ export default function DebugWorkspace() {
                   <button onClick={showHierarchy3} className="btn-primary text-[10px]"
                     title="Phase-III (비즈니스 트리) - 한글 모델 경로 + 관련 SQL">
                     <Layers size={11} /> Phase-III
+                  </button>
+                  {/* v3.25.0 - AI 분석 버튼 (인디고 색, Phase-III 옆) */}
+                  <button
+                    onClick={(e) => { e.stopPropagation(); navigate(`/dev/advisor/${file.id}`); }}
+                    className="text-[10px] px-2 py-1 rounded inline-flex items-center gap-1 transition-colors"
+                    style={{
+                      background: "rgb(79 70 229)",
+                      color: "white",
+                      fontWeight: 600,
+                    }}
+                    title="AI 분석 - 룰 기반 어드바이저 + LLM 자세히 보기 (Phase-III 분석 후 사용 가능)">
+                    <Brain size={11} /> AI 분석
                   </button>
                   <button onClick={showMindmap} className="btn-primary text-[10px]">
                     <Network size={11} /> 마인드맵
@@ -936,6 +1036,7 @@ export default function DebugWorkspace() {
             </div>
           </div>
         )}
+        </div>{/* v3.25.2 - 우측 wrapper 닫기 */}
       </div>
 
       {/* 모달들 */}
@@ -1743,22 +1844,30 @@ function ParametersView({ sections }: { sections: any[] }) {
             <table className="w-full text-[11px]">
               <thead className="bg-surface2/20 border-b border-border/40 text-[9px] text-muted">
                 <tr>
-                  <th className="text-left py-1 px-2 font-normal">변수명</th>
+                  <th className="text-left py-1 px-2 font-normal" style={{ width: "30%" }}>변수명</th>
+                  {/* v3.25.2 - 한글명 컬럼 분리 (이전: 변수명 셀 안에 두 줄) */}
+                  <th className="text-left py-1 px-2 font-normal" style={{ width: "20%" }}>한글명</th>
                   <th className="text-left py-1 px-2 font-normal">값</th>
                 </tr>
               </thead>
               <tbody>
                 {items.map((i: any, idx: number) => (
                   <tr key={idx} className="border-b border-border/40 hover:bg-surface2/30">
-                    <td className="py-1 px-2" style={{ width: 280 }}>
-                      <div className="mono text-muted">{i.name}</div>
-                      {i.name_kr && (
+                    {/* v3.25.2 - 변수명만 (한 줄) */}
+                    <td className="py-1 px-2 align-top">
+                      <div className="mono text-muted break-all">{i.name}</div>
+                    </td>
+                    {/* v3.25.2 - 한글명 별도 컬럼 */}
+                    <td className="py-1 px-2 align-top">
+                      {i.name_kr ? (
                         <div className="text-[10px] font-semibold" style={{ color: "rgb(13 148 136)" }}>
                           {i.name_kr}
                         </div>
+                      ) : (
+                        <span className="text-muted text-[10px]">—</span>
                       )}
                     </td>
-                    <td className="py-1 px-2 break-all">
+                    <td className="py-1 px-2 break-all align-top">
                       <div className="mono">
                         {i.value === "" ? <span className="text-muted italic">(empty)</span> : i.value}
                       </div>

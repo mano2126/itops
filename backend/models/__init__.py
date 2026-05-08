@@ -17,6 +17,9 @@ from .debug_log import (
     DebugLogQuery, DebugLogEvent, DebugLogParameter, DebugLogOperation,
     DebugDictionary,
 )
+# v3.25.0 - AI 분석 + 시스템 설정
+from .system_setting import SystemSetting, DEFAULT_SETTINGS
+from .advisor import AdvisorFinding, AdvisorFeedback, AdvisorUsageStat
 
 __all__ = [
     "User", "AuditLog",
@@ -30,4 +33,7 @@ __all__ = [
     "DebugLogFile", "DebugLogError", "DebugLogTable", "DebugLogAssignment",
     "DebugLogQuery", "DebugLogEvent", "DebugLogParameter", "DebugLogOperation",
     "DebugDictionary",
+    # v3.25.0
+    "SystemSetting", "DEFAULT_SETTINGS",
+    "AdvisorFinding", "AdvisorFeedback", "AdvisorUsageStat",
 ]
