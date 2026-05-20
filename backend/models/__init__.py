@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM 모델."""
+﻿"""SQLAlchemy ORM 모델."""
 from .user import User
 from .audit_log import AuditLog
 from .asset import (
@@ -20,6 +20,8 @@ from .debug_log import (
 # v3.25.0 - AI 분석 + 시스템 설정
 from .system_setting import SystemSetting, DEFAULT_SETTINGS
 from .advisor import AdvisorFinding, AdvisorFeedback, AdvisorUsageStat
+from .query_tuning import QueryTuning  # v3.25.8
+from .mdd_namespace_color import MddNamespaceColor  # v3.26.0
 
 __all__ = [
     "User", "AuditLog",

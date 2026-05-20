@@ -1,4 +1,4 @@
-"""시스템 설정 모델 (key-value).
+﻿"""시스템 설정 모델 (key-value).
 
 Ollama 서버 URL/모델, 타임아웃 등 시스템 단위 설정 저장.
 admin만 변경 가능.
@@ -48,4 +48,10 @@ DEFAULT_SETTINGS = [
      "description": "Ollama 활성화 여부 (false면 룰 기반만 동작)"},
     {"key": "advisor.auto_analyze", "value": "false",
      "description": "AI 분석 자동 실행 여부 (false면 사용자 [AI 분석] 클릭 시 분석)"},
-]
+
+    # v3.25.8 - AI 쿼리 튜닝
+    {"key": "ai.provider",         "value": "ollama",                       "description": "AI 엔진 선택 (ollama/claude/mock)"},
+    {"key": "ollama.model",        "value": "qwen2.5-coder:7b",             "description": "Ollama 모델명 (디폴트)"},
+    {"key": "claude.api_key",      "value": "",                             "description": "Claude API 키"},
+    {"key": "claude.model",        "value": "claude-sonnet-4-20250514",     "description": "Claude 모델명"},
+    {"key": "claude.timeout_sec",  "value": "60",                           "description": "Claude HTTP 타임아웃 (초)"},]

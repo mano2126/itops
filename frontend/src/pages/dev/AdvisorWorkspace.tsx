@@ -19,9 +19,10 @@ import {
   Activity, Database, Code, FileText, Layers,
   CheckCircle2, XCircle, AlertOctagon, Sparkles, RefreshCw,
   ChevronRight, ChevronDown, Trash2, Search, Filter,
-  ArrowUp, ArrowDown, ArrowUpDown,
+  ArrowUp, ArrowDown, ArrowUpDown, ListChecks, Wand2,
 } from "lucide-react";
 import api from "../../api/client";
+import BadQueryPanel from "./BadQueryPanel";
 
 
 interface Finding {
@@ -105,6 +106,9 @@ export default function AdvisorWorkspace() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+
+  // v3.25.8 - 상단 탭 (findings 기존 / bad-queries 신규)
+  const [activeTab, setActiveTab] = useState<"findings" | "bad-queries">("findings");
   
   // v3.25.6 - 큰 파일 분석 시 진행 시간 표시
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -467,6 +471,31 @@ export default function AdvisorWorkspace() {
         </div>
       </div>
       
+      {/* v3.25.8 - 상단 탭 (Findings / BadQuery) */}
+      <div className="flex items-center gap-0 border-b-2 border-border bg-surface2/30 px-2 flex-shrink-0">
+        <TabButton
+          active={activeTab === "findings"}
+          onClick={() => setActiveTab("findings")}
+          icon={Brain}
+          label="Findings"
+          count={data.findings.length}
+        />
+        <TabButton
+          active={activeTab === "bad-queries"}
+          onClick={() => setActiveTab("bad-queries")}
+          icon={Wand2}
+          label="BadQuery 튜닝"
+          color="rgb(79 70 229)"
+        />
+      </div>
+      
+      {/* 본문 분기: Findings 탭 또는 BadQuery 탭 */}
+      {activeTab === "bad-queries" ? (
+        <div className="flex-1 overflow-hidden">
+          <BadQueryPanel fileId={parseInt(fileId || "0")} />
+        </div>
+      ) : (
+      <>
       {/* 본문: 좌측 1줄 + 우측 상세 */}
       <div className="flex-1 flex overflow-hidden">
         <div className="border-r border-border flex flex-col"
@@ -586,7 +615,39 @@ export default function AdvisorWorkspace() {
           )}
         </div>
       </div>
+      </>
+      )}
     </div>
+  );
+}
+
+
+// ============================================================
+// v3.25.8 - 상단 탭 버튼
+// ============================================================
+function TabButton({ active, onClick, icon: Icon, label, count, color }: {
+  active: boolean;
+  onClick: () => void;
+  icon: any;
+  label: string;
+  count?: number;
+  color?: string;
+}) {
+  const c = color || "rgb(13 148 136)";
+  return (
+    <button
+      onClick={onClick}
+      className="px-3 py-2 text-xs font-bold inline-flex items-center gap-1.5 border-b-2 transition-colors"
+      style={{
+        borderColor: active ? c : "transparent",
+        color: active ? c : "rgb(var(--c-muted))",
+      }}
+    >
+      <Icon size={12} /> {label}
+      {count !== undefined && (
+        <span className="text-[10px] font-normal opacity-70">({count})</span>
+      )}
+    </button>
   );
 }
 

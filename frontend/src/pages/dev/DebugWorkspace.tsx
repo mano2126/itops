@@ -15,7 +15,11 @@ import {
   Upload, Search, RefreshCw, FileText, AlertCircle, Database,
   UserCheck, Trash2, Bug, Network, Code, X, Plus, ArrowUpDown,
   ArrowUp, ArrowDown, GitBranch, ListTree, Activity, Layers,
-  ChevronDown, ChevronRight, Brain, Sparkles
+  ChevronDown, ChevronRight, Brain, Sparkles,
+  // v3.26.0 - MDD 분석도 / 흐름 / 인덱스 권고
+  Workflow, Lightbulb,
+  // v3.26.0_hotfix_007 - 거래 재생
+  PlayCircle,
 } from "lucide-react";
 import api from "../../api/client";
 import { copyToClipboard } from "../../utils/clipboardUtils";
@@ -25,8 +29,17 @@ import HierarchyPopup from "../../components/HierarchyPopup";
 import HierarchyTimelinePopup from "../../components/HierarchyTimelinePopup";
 import HierarchyBusinessPopup from "../../components/HierarchyBusinessPopup";
 import { useFileDrop } from "../../hooks/useFileDrop";
+import QueryTuningPanel from "./QueryTuningPanel";  // v3.25.8 - AI 쿼리 튜닝
+// v3.26.0 - 개발자 필살기 3종 (hotfix_004: 팝업 모달로 변경)
+import MddSequenceDiagramPopup from "./MddSequenceDiagramPopup";
+import FlowTreePopup from "./FlowTreePopup";
+import IndexAdvisorPopup from "./IndexAdvisorPopup";
+// v3.26.0_hotfix_007 - 거래 재생
+import FlowAnimationPopup from "./FlowAnimationPopup";
 
-type Tab = "errors" | "queries" | "events" | "parameters" | "tables" | "assignments";
+// v3.26.0 - Tab 타입에 mdd/flow/index 추가
+type Tab = "errors" | "queries" | "events" | "parameters" | "tables" | "assignments"
+         | "mdd" | "flow" | "index";
 // v2.8 - 좌측 목록 정렬 키 (6가지)
 type SortKey = "uploaded_at" | "uploaded_by" | "trade_date" | "filename" | "service" | "errors";
 
@@ -119,6 +132,12 @@ export default function DebugWorkspace() {
   const [hierarchyOpen, setHierarchyOpen] = useState(_savedState.hierarchyOpen ?? false);
   const [hierarchy2Open, setHierarchy2Open] = useState(_savedState.hierarchy2Open ?? false);
   const [hierarchy3Open, setHierarchy3Open] = useState(_savedState.hierarchy3Open ?? false);
+  // v3.26.0_hotfix_004 - 개발자 필살기 팝업 (탭 클릭 시 열림)
+  const [mddPopupOpen, setMddPopupOpen] = useState(false);
+  const [flowPopupOpen, setFlowPopupOpen] = useState(false);
+  const [indexPopupOpen, setIndexPopupOpen] = useState(false);
+  // v3.26.0_hotfix_007 - 거래 재생 팝업
+  const [flowPlayPopupOpen, setFlowPlayPopupOpen] = useState(false);
   // v3.1 - Phase 분석 로딩 모달 (큰 로그는 시간 걸림 → 사용자에게 시각적 피드백)
   const [analyzing, setAnalyzing] = useState<{ phase: "II" | "III" | null; fileName?: string }>({ phase: null });
   const [timeline, setTimeline] = useState<any[]>([]);
@@ -250,6 +269,10 @@ export default function DebugWorkspace() {
   // 활성 탭이 바뀌거나 새 파일 선택 시 호출됨. 캐시 hit 시 즉시 반환, miss 시 fetch.
   const loadTabData = useCallback(async (targetTab: Tab) => {
     if (!selectedId) return;
+    // v3.26.0 - mdd/flow/index 탭은 자체 컴포넌트가 직접 API 호출
+    if (targetTab === "mdd" || targetTab === "flow" || targetTab === "index") {
+      return;
+    }
     const cacheKey = `${selectedId}:${targetTab}`;
     const cached = tabCacheRef.current.get(cacheKey);
     if (cached) {
@@ -1013,6 +1036,26 @@ export default function DebugWorkspace() {
                   icon={Database} label={`테이블 ${file?.counts?.tables ?? tables.length}`} />
                 <TabBtn active={tab === "assignments"} onClick={() => setTab("assignments")}
                   icon={UserCheck} label={`할당 ${file?.counts?.assignments ?? assignments.length}`} />
+                {/* v3.26.0_hotfix_006 - 개발자 필살기 3종 강조 영역 시작 */}
+                <div className="flex items-stretch border-l-2 border-dashed border-brand/40 ml-1 pl-1 relative">
+                  <span className="absolute -top-0.5 left-2 text-[8px] font-bold px-1.5 rounded-sm tracking-wider"
+                        style={{ background: "linear-gradient(135deg, rgb(79 70 229), rgb(13 148 136))", color: "white" }}>
+                    ⚡ NEW
+                  </span>
+                  <TabBtnHighlight active={mddPopupOpen} onClick={() => setMddPopupOpen(true)}
+                    icon={Workflow} label="MDD 분석도"
+                    accent="rgb(79 70 229)" tabKey="mdd" />
+                  <TabBtnHighlight active={flowPopupOpen} onClick={() => setFlowPopupOpen(true)}
+                    icon={GitBranch} label="흐름 트리"
+                    accent="rgb(13 148 136)" tabKey="flow" />
+                  <TabBtnHighlight active={indexPopupOpen} onClick={() => setIndexPopupOpen(true)}
+                    icon={Lightbulb} label="인덱스 권고"
+                    accent="rgb(217 119 6)" tabKey="index" />
+                  {/* v3.26.0_hotfix_007 - 거래 재생 (보라→청록 그라데이션) */}
+                  <TabBtnHighlight active={flowPlayPopupOpen} onClick={() => setFlowPlayPopupOpen(true)}
+                    icon={PlayCircle} label="거래 재생"
+                    accent="rgb(168 85 247)" tabKey="flowplay" />
+                </div>
               </div>
 
               <div className="p-3">
@@ -1032,6 +1075,7 @@ export default function DebugWorkspace() {
                 {tabLoading !== tab && tab === "parameters" && <ParametersView sections={parameters} />}
                 {tabLoading !== tab && tab === "tables" && <TablesView items={tables} />}
                 {tabLoading !== tab && tab === "assignments" && <AssignmentsView items={assignments} onUpdate={updateAssignment} />}
+                {/* v3.26.0_hotfix_004 - 탭 내부 렌더 제거, 팝업으로 처리 (아래) */}
               </div>
             </div>
           </div>
@@ -1068,6 +1112,32 @@ export default function DebugWorkspace() {
           centerInfo={vizData}
           fileId={selectedId}
           onClose={() => setHierarchy3Open(false)}
+        />
+      )}
+      {/* v3.26.0_hotfix_004 - 개발자 필살기 3종 팝업 */}
+      {mddPopupOpen && selectedId && (
+        <MddSequenceDiagramPopup
+          fileId={selectedId}
+          onClose={() => setMddPopupOpen(false)}
+        />
+      )}
+      {flowPopupOpen && selectedId && (
+        <FlowTreePopup
+          fileId={selectedId}
+          onClose={() => setFlowPopupOpen(false)}
+        />
+      )}
+      {indexPopupOpen && selectedId && (
+        <IndexAdvisorPopup
+          fileId={selectedId}
+          onClose={() => setIndexPopupOpen(false)}
+        />
+      )}
+      {/* v3.26.0_hotfix_007 - 거래 재생 팝업 */}
+      {flowPlayPopupOpen && selectedId && (
+        <FlowAnimationPopup
+          fileId={selectedId}
+          onClose={() => setFlowPlayPopupOpen(false)}
         />
       )}
       
@@ -1422,6 +1492,75 @@ function TabBtn({ active, onClick, icon: Icon, label }: any) {
   );
 }
 
+// v3.26.0_hotfix_006 - 개발자 필살기 3종 강조 탭
+// 본부장님 UX 본질: "선택할 수 있는 메뉴라고 보이게 눈에 띄게"
+//   - 그라데이션 배경 (각 accent 색상의 옅은 톤)
+//   - 좌측 컬러바 (강한 accent)
+//   - 첫 방문 시 펄스 애니메이션 (3초간, localStorage 로 1회만)
+//   - hover 시 강한 배경 (클릭 가능 시그널)
+function TabBtnHighlight({
+  active, onClick, icon: Icon, label, accent, tabKey
+}: { active: boolean; onClick: () => void; icon: any; label: string; accent: string; tabKey: string }) {
+  const storageKey = `mdd_tab_seen_${tabKey}`;
+  const [pulse, setPulse] = useState<boolean>(() => {
+    try { return localStorage.getItem(storageKey) !== "1"; } catch { return false; }
+  });
+  const [hover, setHover] = useState(false);
+
+  function handleClick() {
+    if (pulse) {
+      try { localStorage.setItem(storageKey, "1"); } catch {}
+      setPulse(false);
+    }
+    onClick();
+  }
+
+  // 배경 - 활성 시 강조, hover 시 그라데이션, 평소 옅은 톤
+  const bg = active
+    ? `linear-gradient(180deg, ${accent}22, ${accent}11)`
+    : hover
+      ? `linear-gradient(180deg, ${accent}1a, ${accent}08)`
+      : `linear-gradient(180deg, ${accent}0d, transparent)`;
+
+  return (
+    <button
+      onClick={handleClick}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      className="relative flex items-center gap-1.5 px-3 py-2 text-[11px] border-b-2 transition-all"
+      style={{
+        background: bg,
+        borderBottomColor: active ? accent : "transparent",
+        borderLeftWidth: 2,
+        borderLeftStyle: "solid",
+        borderLeftColor: active ? accent : `${accent}40`,
+        color: active ? accent : "rgb(var(--c-text))",
+        fontWeight: 700,
+        animation: pulse ? "tabPulse 1.8s ease-in-out 0s 3" : undefined,
+      }}
+      title={`${label} - 클릭하여 큰 화면으로 열기`}
+    >
+      <Icon size={12} style={{ color: accent }} />
+      <span>{label}</span>
+      {!active && (
+        <span
+          className="text-[8px] px-1 rounded-sm font-bold ml-0.5"
+          style={{ background: accent, color: "white", opacity: 0.85 }}
+        >
+          열기
+        </span>
+      )}
+      {/* CSS keyframes 인라인 주입 (한 번만) */}
+      <style>{`
+        @keyframes tabPulse {
+          0%, 100% { box-shadow: inset 0 0 0 0 ${accent}00; transform: translateY(0); }
+          50%      { box-shadow: inset 0 -3px 0 0 ${accent}aa; transform: translateY(-1px); }
+        }
+      `}</style>
+    </button>
+  );
+}
+
 // 5번: 에러 카드 - id로 ref 등록 + 하이라이트
 function ErrorsView({ items, highlightedId, refMap }: {
   items: any[]; highlightedId: number | null;
@@ -1679,9 +1818,12 @@ function QueriesView({ items }: { items: any[] }) {
               </span>
             </div>
 
-            {/* 펼침 - SQL 본문 */}
+            {/* 펼침 - v3.25.8: 2분할 (좌: SQL 본문 / 우: AI 튜닝) */}
             {isOpen && (
-              <div className="border-t border-border/40 bg-surface2/20 p-2 space-y-2">
+              <div className="border-t border-border/40 bg-surface2/20 p-2">
+                <div className="grid gap-3" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                  {/* ===== 좌측: 기존 SQL 본문 + 메타 ===== */}
+                  <div className="space-y-2 min-w-0">
                 {/* v0.86 - 메타 상세 (한글명/주제영역/담당자/보안) */}
                 {q.meta && (q.meta.subject_leaf || q.meta.is_pii || q.meta.is_encrypted) && (
                   <div className="text-[10px] flex flex-wrap items-center gap-x-3 gap-y-0.5 pb-1.5 border-b border-border/30">
@@ -1749,6 +1891,16 @@ function QueriesView({ items }: { items: any[] }) {
                 )}
                 <div className="text-[10px] text-muted">
                   L{q.line_no} · {q.timestamp}
+                </div>
+                  </div>
+                  {/* ===== 우측: AI 튜닝 (v3.25.8 신규) ===== */}
+                  <div className="border-l border-border/40 pl-3 min-w-0">
+                    <QueryTuningPanel
+                      queryId={q.id}
+                      originalSql={q.sql_text || q.sql_preview || ""}
+                      compact={true}
+                    />
+                  </div>
                 </div>
               </div>
             )}

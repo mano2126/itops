@@ -1,4 +1,4 @@
-"""
+﻿"""
 L-ONE ITOps Platform - Backend Entry Point.
 
 실행:
@@ -360,6 +360,8 @@ from api import (
     security_router, auto_collect_router,
     data_model_router, debug_log_router,
     system_settings_router, advisor_router,  # v3.25.0
+    query_tuning_router,  # v3.25.8
+    mdd_router,  # v3.26.0 - MDD/Flow/Index advisor - AI 쿼리 튜닝
 )
 
 
@@ -773,6 +775,9 @@ app.include_router(debug_log_router.dict_router)  # v0.99 - 디버그 사전
 # v3.25.0 - AI 분석 + 시스템 설정
 app.include_router(system_settings_router.router)
 app.include_router(advisor_router.router)
+app.include_router(query_tuning_router.router)  # v3.25.8
+app.include_router(mdd_router.router)  # v3.26.0
+app.include_router(mdd_router.ns_router)  # v3.26.0
 
 
 # ============================================================
