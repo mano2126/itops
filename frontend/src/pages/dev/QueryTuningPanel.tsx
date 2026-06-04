@@ -1,25 +1,30 @@
 /**
  * QueryTuningPanel — 단일 쿼리의 AI 튜닝 결과 표시.
  *
+ * v3.26.0_hotfix_012 (2026-05-14) 본부장님 본질:
+ *   문제 - AI 튜닝 요청 중 다른 화면 갔다 오면 초기화
+ *          + frontend timeout 120초 < backend 164.5초 → 타임아웃 에러
+ *   처방 - 진행상태/결과/axios 호출을 tuningStore (모듈 레벨) 로 이관
+ *          → 화면 이동(unmount)해도 진행 계속, 돌아오면 복원
+ *          → timeout 300초 (backend 180초 + 여유)
+ *          → 진행 중 경과 시간 표시
+ *
  * v3.25.8 - 본부장님 요청 핵심 컴포넌트:
  *   - DebugWorkspace: QueriesView 펼침 시 우측에 표시
  *   - AdvisorWorkspace: BadQuery 탭 우측에 표시
- *
- * 동작:
- *   1. 마운트 시 GET /query-tuning/tune/{queryId} → 룰 결과 즉시 로드
- *   2. [AI 튜닝 요청] 클릭 → POST /query-tuning/tune/{queryId} → LLM 호출
- *   3. 캐시 hit 시 즉시 표시 (LLM 호출 없음)
- *   4. accept/reject 피드백 → POST /query-tuning/feedback/{queryId}
  */
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useSyncExternalStore } from "react";
 import {
-  Sparkles, RefreshCw, ThumbsUp, ThumbsDown, AlertTriangle,
-  AlertCircle, Info, CheckCircle2, Loader2, XCircle, Wand2,
+  Sparkles, RefreshCw, ThumbsUp, ThumbsDown,
+  CheckCircle2, Loader2, XCircle, Wand2, Copy, Check,
 } from "lucide-react";
-import api from "../../api/client";
 import {
-  simpleDiffLines, tokenizeSql, ISSUE_LABELS, severityColor, severityLabel,
+  tokenizeSql, ISSUE_LABELS, severityColor, severityLabel, formatSql,
 } from "../../utils/sqlUtils";
+import {
+  subscribeTuning, getTuningState, loadTuning,
+  requestTuning, resetAndRetry, submitFeedback,
+} from "../../utils/tuningStore";
 
 
 export interface QueryTuningPanelProps {
@@ -30,104 +35,48 @@ export interface QueryTuningPanelProps {
 }
 
 
-interface Tuning {
-  id: number;
-  query_id: number;
-  file_id: number;
-  issues: string[];
-  severity: "critical" | "warning" | "info" | "ok" | null;
-  rule_summary: string | null;
-  tuned_sql: string | null;
-  tuning_explanation: string | null;
-  llm_provider: string | null;
-  llm_model: string | null;
-  llm_tuned_at: string | null;
-  llm_duration_ms: number | null;
-  llm_error: string | null;
-  user_action: "accept" | "reject" | "pending" | null;
-  user_comment: string | null;
-  has_tuning: boolean;
-  created_at: string;
-}
-
-
 export default function QueryTuningPanel({ queryId, originalSql, compact = false }: QueryTuningPanelProps) {
-  const [tuning, setTuning] = useState<Tuning | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [tuning_in_progress, setTuningInProgress] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // v3.26.0_hotfix_012 - 모듈 store 구독 (컴포넌트 unmount 와 무관하게 생존)
+  const state = useSyncExternalStore(
+    (cb) => subscribeTuning(queryId, cb),
+    () => getTuningState(queryId),
+  );
 
-  // 1. 마운트 시 룰 결과 자동 로드 (LLM 호출 안 함)
-  const loadTuning = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const { data } = await api.get(`/query-tuning/tune/${queryId}`);
-      setTuning(data.tuning);
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || e?.message || "로드 실패");
-    } finally {
-      setLoading(false);
+  const tuning = state.tuning;
+  const isRunning = state.status === "running";
+  const isLoading = state.status === "loading" || state.status === "idle";
+  const error = state.error;
+
+  // 진행 중 경과 시간 (1초마다 갱신)
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!isRunning || !state.startedAt) {
+      setElapsed(0);
+      return;
     }
+    const tick = () => setElapsed(Math.floor((Date.now() - state.startedAt!) / 1000));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning, state.startedAt]);
+
+  // 마운트 시 룰 결과 자동 로드 (이미 done/running 이면 store 가 재로드 안 함)
+  useEffect(() => {
+    loadTuning(queryId);
   }, [queryId]);
 
-  useEffect(() => { loadTuning(); }, [loadTuning]);
-
-  // 2. AI 튜닝 요청 (LLM 호출)
-  async function requestTuning() {
-    setTuningInProgress(true);
-    setError(null);
-    try {
-      const { data } = await api.post(
-        `/query-tuning/tune/${queryId}`,
-        null,
-        { timeout: 120000 }, // 2분 (Ollama는 첫 호출 시 모델 로드로 느릴 수 있음)
-      );
-      if (data.ok) {
-        setTuning(data.tuning);
-      } else {
-        setError(data.error || "튜닝 실패");
-        if (data.tuning) setTuning(data.tuning);
-      }
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || e?.message || "튜닝 요청 실패");
-    } finally {
-      setTuningInProgress(false);
-    }
-  }
-
-  // 3. 재요청 (캐시 삭제 후 다시)
-  async function resetAndRetry() {
+  const onRequestTuning = useCallback(() => { requestTuning(queryId); }, [queryId]);
+  const onResetRetry = useCallback(() => {
     if (!confirm("기존 튜닝 결과를 삭제하고 다시 요청합니다. 계속?")) return;
-    setTuningInProgress(true);
-    setError(null);
-    try {
-      await api.delete(`/query-tuning/tune/${queryId}`);
-      const { data } = await api.post(
-        `/query-tuning/tune/${queryId}`,
-        null,
-        { timeout: 120000 },
-      );
-      if (data.ok) setTuning(data.tuning);
-      else setError(data.error || "재요청 실패");
-    } catch (e: any) {
-      setError(e?.response?.data?.detail || e?.message || "재요청 실패");
-    } finally {
-      setTuningInProgress(false);
-    }
-  }
+    resetAndRetry(queryId);
+  }, [queryId]);
+  const onFeedback = useCallback((action: "accept" | "reject") => {
+    submitFeedback(queryId, action);
+  }, [queryId]);
+  const onReload = useCallback(() => { loadTuning(queryId, true); }, [queryId]);
 
-  // 4. 피드백
-  async function submitFeedback(action: "accept" | "reject") {
-    try {
-      const { data } = await api.post(`/query-tuning/feedback/${queryId}`, { action });
-      if (data.ok) setTuning(data.tuning);
-    } catch (e: any) {
-      alert("피드백 저장 실패: " + (e?.response?.data?.detail || e?.message));
-    }
-  }
-
-  if (loading) {
+  // 로딩 중 (룰 결과 최초 로드)
+  if (isLoading && !tuning) {
     return (
       <div className="p-3 text-center text-muted text-[11px]">
         <Loader2 size={14} className="inline animate-spin mr-1" />
@@ -136,6 +85,7 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
     );
   }
 
+  // 에러 + 튜닝 결과 없음
   if (error && !tuning) {
     return (
       <div className="p-3 text-[11px]">
@@ -143,7 +93,7 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
           <XCircle size={12} className="mt-0.5 shrink-0" />
           <span>{error}</span>
         </div>
-        <button onClick={loadTuning} className="btn-ghost text-[10px] mt-2">
+        <button onClick={onReload} className="btn-ghost text-[10px] mt-2">
           <RefreshCw size={10} /> 다시 시도
         </button>
       </div>
@@ -154,6 +104,11 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
 
   const hasIssues = (tuning.issues || []).length > 0;
   const sevColor = severityColor(tuning.severity);
+
+  // 경과 시간 포맷
+  const elapsedText = elapsed >= 60
+    ? `${Math.floor(elapsed / 60)}분 ${elapsed % 60}초`
+    : `${elapsed}초`;
 
   return (
     <div className={`flex flex-col ${compact ? "" : "h-full"}`}>
@@ -200,17 +155,17 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
         <span className="ml-auto">
           {!tuning.has_tuning && hasIssues && (
             <button
-              onClick={requestTuning}
-              disabled={tuning_in_progress}
+              onClick={onRequestTuning}
+              disabled={isRunning}
               className="text-[10px] px-2 py-1 rounded inline-flex items-center gap-1 font-bold"
               style={{
-                background: tuning_in_progress ? "rgb(100 116 139)" : "rgb(79 70 229)",
+                background: isRunning ? "rgb(100 116 139)" : "rgb(79 70 229)",
                 color: "white",
               }}
             >
-              {tuning_in_progress ? (
+              {isRunning ? (
                 <>
-                  <Loader2 size={10} className="animate-spin" /> AI 호출 중...
+                  <Loader2 size={10} className="animate-spin" /> AI 호출 중... ({elapsedText})
                 </>
               ) : (
                 <>
@@ -221,16 +176,30 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
           )}
           {tuning.has_tuning && (
             <button
-              onClick={resetAndRetry}
-              disabled={tuning_in_progress}
+              onClick={onResetRetry}
+              disabled={isRunning}
               className="text-[10px] px-1.5 py-0.5 rounded inline-flex items-center gap-1 border border-border text-muted hover:bg-surface2"
               title="기존 결과 삭제 후 다시 요청"
             >
-              <RefreshCw size={10} className={tuning_in_progress ? "animate-spin" : ""} /> 재요청
+              <RefreshCw size={10} className={isRunning ? "animate-spin" : ""} /> 재요청
             </button>
           )}
         </span>
       </div>
+
+      {/* v3.26.0_hotfix_012 - AI 호출 진행 중 안내 (화면 이동해도 유지됨) */}
+      {isRunning && (
+        <div
+          className="text-[10px] mt-2 px-2 py-1.5 rounded flex items-center gap-1.5"
+          style={{ background: "rgb(79 70 229 / 0.08)", color: "rgb(79 70 229)" }}
+        >
+          <Loader2 size={11} className="animate-spin shrink-0" />
+          <span>
+            AI가 쿼리를 분석하고 있습니다 ({elapsedText} 경과). 다른 화면으로 이동해도
+            분석은 계속되며, 돌아오면 결과를 확인할 수 있습니다.
+          </span>
+        </div>
+      )}
 
       {/* 룰 요약 */}
       {tuning.rule_summary && hasIssues && (
@@ -268,7 +237,7 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
           {/* 튜닝된 SQL */}
           <div>
             <div className="text-[10px] text-muted mb-1 font-semibold">✨ AI 권고 SQL:</div>
-            <DiffView original={originalSql} tuned={tuning.tuned_sql} compact={compact} />
+            <TunedSqlView tuned={tuning.tuned_sql} compact={compact} />
           </div>
 
           {/* 설명 */}
@@ -288,7 +257,7 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
           <div className="flex items-center gap-2 pt-2 border-t border-border/40">
             <span className="text-[10px] text-muted">이 튜닝은 어떠세요?</span>
             <button
-              onClick={() => submitFeedback("accept")}
+              onClick={() => onFeedback("accept")}
               className="text-[10px] px-2 py-0.5 rounded inline-flex items-center gap-1 transition"
               style={{
                 background:
@@ -300,7 +269,7 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
               <ThumbsUp size={10} /> 적용 가능
             </button>
             <button
-              onClick={() => submitFeedback("reject")}
+              onClick={() => onFeedback("reject")}
               className="text-[10px] px-2 py-0.5 rounded inline-flex items-center gap-1 transition"
               style={{
                 background:
@@ -323,7 +292,7 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
       )}
 
       {/* 튜닝 결과 없음 + 이슈 있음 → 안내 */}
-      {!tuning.has_tuning && hasIssues && !tuning_in_progress && !error && (
+      {!tuning.has_tuning && hasIssues && !isRunning && !error && (
         <div className="text-[10px] text-muted mt-2 italic">
           위 [AI 튜닝 요청] 버튼을 클릭하면 AI가 이 쿼리를 분석하고 튜닝안을 제시합니다.
         </div>
@@ -333,57 +302,80 @@ export default function QueryTuningPanel({ queryId, originalSql, compact = false
 }
 
 
-// ============================================================
-// DiffView - 좌우 분할 라인 diff
-// ============================================================
-function DiffView({
-  original, tuned, compact,
-}: {
-  original: string;
-  tuned: string;
-  compact: boolean;
-}) {
-  const { left, right } = simpleDiffLines(original, tuned);
 
-  const maxH = compact ? 240 : 480;
+// ============================================================
+// TunedSqlView - 튜닝 후 SQL 단일 표시 + 복사 버튼
+//
+// v3.26.0_hotfix_019 (2026-05-14) 본부장님 본질:
+//   - 원본 컬럼 제거 (화면 왼쪽 SQL 본문에 이미 있어 중복).
+//   - AI 가 반환한 SQL 을 formatSql(결정적 포맷터)로 정리:
+//     스페이스 2칸 들여쓰기, 서브쿼리 깊이 들여쓰기, 함수인자 한 줄.
+//     -> AI 의 탭/불일치 들여쓰기를 frontend 가 일관되게 교정,
+//        소스분석기 통과.
+//   - 복사 버튼: 포맷된 SQL 을 클립보드로 (개발자가 바로 사용).
+// ============================================================
+function TunedSqlView({ tuned, compact }: { tuned: string; compact: boolean }) {
+  const maxH = compact ? 320 : 560;
+  const formatted = formatSql(tuned);
+  const lines = formatted.split("\n");
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // clipboard 권한 실패 시 textarea fallback
+      const ta = document.createElement("textarea");
+      ta.value = formatted;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch {}
+      document.body.removeChild(ta);
+    }
+  }
+
   return (
     <div
-      className="grid grid-cols-2 gap-1 text-[10px] mono border border-border/40 rounded overflow-hidden"
+      className="text-[10px] mono border border-border/40 rounded overflow-hidden"
       style={{ maxHeight: maxH }}
     >
-      <div className="overflow-auto bg-surface2/20" style={{ maxHeight: maxH }}>
-        <div className="text-[9px] text-muted px-2 py-0.5 sticky top-0 bg-surface2 border-b border-border/40">
-          원본
-        </div>
-        {left.map((line, idx) => (
-          <DiffLineRow key={`l-${idx}`} line={line} />
-        ))}
+      <div className="flex items-center px-2 py-0.5 sticky top-0 bg-surface2 border-b border-border/40">
+        <span className="text-[9px] text-muted flex-1">튜닝 후 SQL</span>
+        <button
+          onClick={handleCopy}
+          className="flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded hover:bg-surface transition-colors"
+          title="포맷된 SQL 복사"
+        >
+          {copied
+            ? <><Check size={11} className="text-success" /><span className="text-success">복사됨</span></>
+            : <><Copy size={11} className="text-muted" /><span className="text-muted">복사</span></>}
+        </button>
       </div>
-      <div className="overflow-auto bg-surface2/20" style={{ maxHeight: maxH }}>
-        <div className="text-[9px] text-muted px-2 py-0.5 sticky top-0 bg-surface2 border-b border-border/40">
-          튜닝 후
-        </div>
-        {right.map((line, idx) => (
-          <DiffLineRow key={`r-${idx}`} line={line} />
+      <div className="overflow-auto bg-surface2/20" style={{ maxHeight: maxH - 22 }}>
+        {lines.map((line, idx) => (
+          <SqlLineRow key={idx} text={line} />
         ))}
       </div>
     </div>
   );
 }
 
-function DiffLineRow({ line }: { line: { type: string; text: string; lineNo: number } }) {
-  let bg = "transparent";
-  if (line.type === "removed") bg = "rgb(220 38 38 / 0.10)";
-  else if (line.type === "added") bg = "rgb(13 148 136 / 0.10)";
+function SqlLineRow({ text }: { text: string }) {
+  // 선행 공백(들여쓰기) 보존 + 키워드 하이라이트
+  const indentMatch = text.match(/^( *)/);
+  const indent = indentMatch ? indentMatch[1] : "";
+  const body = text.slice(indent.length);
+  const tokens = tokenizeSql(body);
 
-  if (line.type === "same" && !line.text) {
-    return <div style={{ height: 14, background: "rgb(0 0 0 / 0.03)" }} />;
-  }
-
-  const tokens = tokenizeSql(line.text);
+  if (!body) return <div style={{ height: 12 }} />;
 
   return (
-    <div className="px-2 py-0.5 whitespace-pre-wrap break-all" style={{ background: bg }}>
+    <div className="px-2 py-0.5 whitespace-pre-wrap break-all leading-relaxed">
+      <span style={{ whiteSpace: "pre" }}>{indent}</span>
       {tokens.map((t, i) => (
         <span key={i} style={t.isKeyword ? { color: "rgb(79 70 229)", fontWeight: 600 } : undefined}>
           {t.text}

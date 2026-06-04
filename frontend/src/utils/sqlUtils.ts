@@ -172,3 +172,159 @@ export function severityLabel(sev: string | null | undefined): string {
   if (sev === "info") return "참고";
   return "-";
 }
+
+
+/**
+ * SQL 포맷터 — 결정적(deterministic) 토큰 파서.
+ *
+ * v3.26.0_hotfix_019 (2026-05-14) 본부장님 본질:
+ *   AI 프롬프트로 포맷시키면 탭 들여쓰기 + 들여쓰기 불일치 ->
+ *   소스분석기 통과 못 함. AI 는 비결정적이라 포맷 일관성 보장 불가.
+ *   -> 포맷은 frontend 결정적 포맷터가 책임진다.
+ *
+ * 규칙:
+ *   - 들여쓰기는 반드시 스페이스 2칸 (탭 절대 사용 안 함).
+ *   - 괄호 종류 구분: '(' 다음이 SELECT 면 서브쿼리, 아니면 함수.
+ *     . 서브쿼리 -> 안쪽 절을 한 단계 더(2 레벨) 들여쓰기.
+ *     . 함수(MIN/TO_DATE/SUBSTR 등) -> 인자를 한 줄에 유지.
+ *   - 절 구분 쉼표(SELECT 컬럼, FROM 인라인뷰)는 줄바꿈(leading comma).
+ *   - 함수 인자 쉼표는 줄바꿈하지 않음.
+ *   - SELECT/FROM/WHERE/GROUP BY/ORDER BY/AND/OR 등은 새 줄에서 시작.
+ *   - 문자열 리터럴과 주석은 통째로 보존.
+ */
+export function formatSql(sql: string): string {
+  if (!sql) return "";
+
+  const UNIT = "  "; // 스페이스 2칸 — 탭 금지
+
+  const tokenRe = /\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"|[(),]|[^\s(),]+/g;
+  const cleaned = sql.replace(/\s+/g, " ").trim();
+  const toks: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(cleaned)) !== null) toks.push(m[0]);
+
+  const MAJOR_BLOCK = new Set(["SELECT", "FROM"]);
+  const MAJOR_INLINE = new Set(["WHERE", "HAVING", "UNION", "MINUS", "INTERSECT"]);
+  const CLImarkers = new Set(["GROUP", "ORDER", "START", "CONNECT"]);
+
+  type Line = { indent: number; text: string };
+  const lines: Line[] = [];
+  let base = 0;             // 현재 절들의 기본 들여쓰기 레벨 (서브쿼리마다 +2)
+  let cur = "";
+  let curIndent = 0;
+  const pstack: ("sub" | "fn")[] = [];
+  const baseStack: number[] = [];
+  let justKeyword = false;
+  let leadComma = false;
+
+  const flush = () => {
+    if (cur.trim().length) lines.push({ indent: curIndent, text: cur.trim() });
+    cur = "";
+  };
+  const newLine = (indent: number, init = "") => {
+    flush();
+    curIndent = indent;
+    cur = init;
+  };
+  const add = (t: string) => {
+    if (cur.length && !cur.endsWith(" ") && !cur.endsWith("(")) cur += " ";
+    cur += t;
+  };
+  const peekNextWord = (idx: number): string =>
+    idx + 1 < toks.length ? toks[idx + 1].toUpperCase() : "";
+
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    const up = t.toUpperCase();
+    const isComment = t.startsWith("/*") || t.startsWith("--");
+    const isString = t.startsWith("'") || t.startsWith('"');
+
+    if (justKeyword) {
+      justKeyword = false;
+      if (isComment) { add(t); flush(); continue; }
+      flush();
+    }
+
+    if (isComment || isString) {
+      if (leadComma) { cur = "," + t; leadComma = false; }
+      else if (cur.length === 0) newLine(base + 1, t);
+      else add(t);
+      continue;
+    }
+
+    if (t === "(") {
+      if (peekNextWord(i) === "SELECT") {
+        // 서브쿼리: "(" 를 부모 절 내용 레벨에, 안쪽은 base+2
+        if (leadComma) { cur = ","; leadComma = false; }
+        cur += "(";              // ",(" 또는 "(" — glue
+        curIndent = base + 1;
+        flush();
+        baseStack.push(base);
+        base += 2;
+        pstack.push("sub");
+      } else {
+        // 함수: 한 줄 유지
+        if (leadComma) { cur = ","; leadComma = false; }
+        if (cur.length && !cur.endsWith("(")) {
+          cur = cur.replace(/ $/, "") + "(";
+        } else {
+          cur += "(";
+        }
+        pstack.push("fn");
+      }
+      continue;
+    }
+    if (t === ")") {
+      const top = pstack.pop();
+      if (top === "sub") {
+        base = baseStack.pop() ?? 0;
+        newLine(base + 1, ")");
+      } else {
+        cur = cur.replace(/ $/, "") + ")";
+      }
+      continue;
+    }
+    if (t === ",") {
+      const top = pstack[pstack.length - 1];
+      if (top === "fn") {
+        cur = cur.replace(/ $/, "") + ", ";
+      } else {
+        newLine(base + 1);
+        leadComma = true;
+      }
+      continue;
+    }
+
+    if (MAJOR_BLOCK.has(up)) {
+      newLine(base, up);
+      justKeyword = true;
+      leadComma = false;
+      continue;
+    }
+    if (MAJOR_INLINE.has(up) || CLImarkers.has(up)) {
+      newLine(base, up);
+      leadComma = false;
+      continue;
+    }
+    if (up === "AND" || up === "OR") {
+      newLine(base + 1, up);
+      leadComma = false;
+      continue;
+    }
+
+    if (leadComma) {
+      cur = "," + t;
+      leadComma = false;
+    } else if (cur.length === 0) {
+      newLine(base + 1, t);
+    } else {
+      add(t);
+    }
+  }
+  flush();
+
+  return lines
+    .filter((l) => l.text.length)
+    .map((l) => UNIT.repeat(Math.max(0, l.indent)) + l.text)
+    .join("\n");
+}

@@ -9,7 +9,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useApp } from "../../store";
 import api from "../../api/client";
 import {
-  Settings, Brain, Cloud, Activity, CheckCircle2, XCircle,
+  Brain, Cloud, Activity, CheckCircle2, XCircle,
   RefreshCw, Save, Sparkles, Server, AlertTriangle,
 } from "lucide-react";
 
@@ -66,15 +66,19 @@ export default function SystemSettings() {
   }
   
   return (
-    <div className="p-4 max-w-5xl mx-auto space-y-4">
-      <div className="flex items-center gap-2 mb-2">
-        <Settings size={20} className="text-brand" />
-        <h1 className="text-xl font-bold">시스템 설정</h1>
-        <span className="ml-auto text-xs text-muted">관리자 전용</span>
+    <div className="space-y-3">
+      {/* v3.26.0_hotfix_034 - 헤더를 시스템 로그 화면과 동일 패턴으로 통일
+          (가운데 정렬 제거, 좌측 정렬) */}
+      <div className="flex items-baseline justify-between">
+        <div className="flex items-baseline gap-2">
+          <h1 className="font-display font-bold text-base">시스템 설정</h1>
+          <span className="text-xs text-muted">/ AI 엔진·시스템 단위 설정</span>
+        </div>
+        <span className="text-xs text-muted">관리자 전용</span>
       </div>
-      
+
       <AIManagementSection />
-      
+
       {/* 차후 확장 영역 (백업, 모니터링 등) */}
       <div className="card p-4 opacity-60">
         <div className="flex items-center gap-2 text-muted">
@@ -96,6 +100,11 @@ function AIManagementSection() {
   const [ollamaModel, setOllamaModel] = useState("");
   const [ollamaTimeout, setOllamaTimeout] = useState("30");
   const [ollamaEnabled, setOllamaEnabled] = useState(true);
+
+  // v3.26.0_hotfix_034 - 모델 드롭다운 (설치된 모델 목록)
+  const [modelList, setModelList] = useState<string[]>([]);
+  const [modelLoading, setModelLoading] = useState(false);
+  const [modelManual, setModelManual] = useState(false);  // 직접 입력 모드
   
   // 테스트 결과
   const [testing, setTesting] = useState(false);
@@ -109,6 +118,30 @@ function AIManagementSection() {
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   
   
+  // v3.26.0_hotfix_034 - 설치된 모델 목록 로드 (드롭다운용)
+  //   별도 모델목록 API 가 없으므로 ollama/test 를 호출해
+  //   응답의 models[] 를 재사용한다 (인계 - 자산 재사용).
+  //   url 인자가 있으면 그 url 로, 없으면 현재 상태값으로.
+  const loadModels = useCallback(async (urlArg?: string) => {
+    const url = urlArg?.trim();
+    if (!url) return;
+    setModelLoading(true);
+    try {
+      const { data } = await api.post<OllamaTestResult>(
+        "/system-settings/ollama/test",
+        { url, model: null, timeout_sec: 10 }
+      );
+      const list = Array.isArray(data?.models) ? data.models : [];
+      setModelList(list);
+      if (list.length === 0) setModelManual(true);
+    } catch {
+      setModelList([]);
+      setModelManual(true);  // 연결 실패 → 직접 입력 폴백
+    } finally {
+      setModelLoading(false);
+    }
+  }, []);
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     try {
@@ -117,16 +150,20 @@ function AIManagementSection() {
       data.forEach(s => { map[s.key] = s; });
       setSettings(map);
       
-      setOllamaUrl(map["ollama.url"]?.value || "http://localhost:11434");
+      const url = map["ollama.url"]?.value || "http://localhost:11434";
+      setOllamaUrl(url);
       setOllamaModel(map["ollama.model"]?.value || "gemma2:9b");
       setOllamaTimeout(map["ollama.timeout_sec"]?.value || "30");
       setOllamaEnabled((map["ollama.enabled"]?.value || "true").toLowerCase() === "true");
+
+      // v3.26.0_hotfix_034 - 설정 url 로 모델 목록 자동 로드
+      loadModels(url);
     } catch (e) {
       console.error("[settings] 로드 실패:", e);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadModels]);
   
   const loadStats = useCallback(async () => {
     try {
@@ -136,7 +173,7 @@ function AIManagementSection() {
       console.error("[stats] 로드 실패:", e);
     }
   }, []);
-  
+
   useEffect(() => {
     loadSettings();
     loadStats();
@@ -156,6 +193,10 @@ function AIManagementSection() {
         }
       );
       setTestResult(data);
+      // v3.26.0_hotfix_034 - 테스트로 받은 모델 목록을 드롭다운에도 반영
+      if (data && Array.isArray(data.models) && data.models.length > 0) {
+        setModelList(data.models);
+      }
     } catch (e: any) {
       setTestResult({
         ok: false,
@@ -253,32 +294,73 @@ function AIManagementSection() {
           </div>
         </div>
         
-        {/* 모델 */}
+        {/* 모델 - v3.26.0_hotfix_034: 설치된 모델 드롭다운 선택 */}
         <div className="space-y-1">
           <label className="text-sm font-semibold flex items-center gap-1">
             <Cloud size={12} /> 모델명
+            <span className="ml-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => loadModels(ollamaUrl)}
+                disabled={modelLoading || !ollamaUrl}
+                className="btn-ghost text-[10px] flex items-center gap-1"
+                title="설치된 모델 목록 새로고침"
+              >
+                <RefreshCw size={10} className={modelLoading ? "animate-spin" : ""} />
+                목록 새로고침
+              </button>
+              <button
+                type="button"
+                onClick={() => setModelManual((v) => !v)}
+                className="btn-ghost text-[10px]"
+                title="드롭다운 / 직접 입력 전환"
+              >
+                {modelManual ? "드롭다운 선택" : "직접 입력"}
+              </button>
+            </span>
           </label>
-          <input
-            type="text"
-            value={ollamaModel}
-            onChange={(e) => setOllamaModel(e.target.value)}
-            placeholder="gemma2:9b"
-            disabled={!ollamaEnabled}
-            list="ollama-models"
-            className="input w-full"
-            style={{ fontFamily: "monospace" }}
-          />
-          <datalist id="ollama-models">
-            {testResult?.models?.map(m => (
-              <option key={m} value={m} />
-            ))}
-          </datalist>
+
+          {modelManual ? (
+            <input
+              type="text"
+              value={ollamaModel}
+              onChange={(e) => setOllamaModel(e.target.value)}
+              placeholder="qwen2.5-coder:7b"
+              disabled={!ollamaEnabled}
+              className="input w-full"
+              style={{ fontFamily: "monospace" }}
+            />
+          ) : (
+            <select
+              value={ollamaModel}
+              onChange={(e) => setOllamaModel(e.target.value)}
+              disabled={!ollamaEnabled || modelLoading}
+              className="input w-full"
+              style={{ fontFamily: "monospace" }}
+            >
+              {/* 현재 설정값이 목록에 없을 수도 있으니 항상 한 항목 보장 */}
+              {ollamaModel && !modelList.includes(ollamaModel) && (
+                <option value={ollamaModel}>{ollamaModel} (현재 설정 · 미설치)</option>
+              )}
+              {modelList.length === 0 && !ollamaModel && (
+                <option value="">— 설치된 모델 없음 —</option>
+              )}
+              {modelList.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+          )}
+
           <div className="text-xs text-muted">
-            추천: <code>gemma2:9b</code> (균형) / <code>gemma2:27b</code> (정확) /{" "}
-            <code>gemma:7b</code> (가벼움)
-            {testResult?.models && testResult.models.length > 0 && (
-              <span className="ml-2 text-success">
-                · 서버에 {testResult.model_count}개 모델 발견
+            {modelLoading ? (
+              <span>설치된 모델 목록을 불러오는 중…</span>
+            ) : modelList.length > 0 ? (
+              <span className="text-success">
+                Ollama 서버에 {modelList.length}개 모델 설치됨 — 드롭다운에서 선택
+              </span>
+            ) : (
+              <span className="text-warning">
+                모델 목록을 불러오지 못했습니다 (Ollama 미실행 / URL 확인) — 직접 입력으로 지정하세요
               </span>
             )}
           </div>
@@ -294,12 +376,12 @@ function AIManagementSection() {
             value={ollamaTimeout}
             onChange={(e) => setOllamaTimeout(e.target.value)}
             min="5"
-            max="300"
+            max="900"
             disabled={!ollamaEnabled}
             className="input w-32"
           />
           <div className="text-xs text-muted">
-            27B 모델은 30~60초, 9B는 10~30초 권장.
+            9B 10~30초, 27B 30~60초 권장. 14B CPU 구동 시 300~600초까지 필요할 수 있습니다.
           </div>
         </div>
         

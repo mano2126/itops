@@ -20,6 +20,10 @@ import {
   Workflow, Lightbulb,
   // v3.26.0_hotfix_007 - 거래 재생
   PlayCircle,
+  // v3.26.10_hotfix_059 - 쿼리 행 튜닝중 표시
+  Loader2,
+  // v3.26.10_hotfix_063 - 좌측 파일 목록 튜닝중 톱니
+  Settings,
 } from "lucide-react";
 import api from "../../api/client";
 import { copyToClipboard } from "../../utils/clipboardUtils";
@@ -110,6 +114,31 @@ export default function DebugWorkspace() {
   const [selectedId, setSelectedId] = useState<number | null>(
     params.get("file") ? parseInt(params.get("file")!) : (_savedState.selectedId ?? null)
   );
+  
+  // v3.26.10_hotfix_063 - AI 튜닝 진행중인 파일 (좌측 목록 톱니 표시)
+  //   서버 /in-progress(hotfix_057) 의 items[].file_id 기준, 4초 폴링.
+  const [tuningFileIds, setTuningFileIds] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    // 톱니 회전 keyframes 1회 주입 (인라인 animation 이 참조)
+    if (!document.getElementById("dw-gear-kf")) {
+      const st = document.createElement("style");
+      st.id = "dw-gear-kf";
+      st.textContent = "@keyframes dwGearSpin{ from{ transform:rotate(0deg);} to{ transform:rotate(360deg);} }";
+      document.head.appendChild(st);
+    }
+    let alive = true;
+    async function poll() {
+      try {
+        const { data } = await api.get("/query-tuning/in-progress", { timeout: 10000 });
+        if (!alive) return;
+        const fids = (data?.items || []).map((x: any) => x.file_id).filter((v: any) => v != null);
+        setTuningFileIds(new Set(fids));
+      } catch { /* 폴링은 조용히 실패 */ }
+    }
+    poll();
+    const t = setInterval(poll, 4000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
   
   // 우측 데이터
   const [file, setFile] = useState<any>(null);
@@ -792,6 +821,12 @@ export default function DebugWorkspace() {
                             E{f.error_count}
                           </span>
                         )}
+                        {/* v3.26.10_hotfix_063 - AI 튜닝 진행중 톱니 */}
+                        {tuningFileIds.has(f.id) && (
+                          <Settings size={11} className="shrink-0"
+                            style={{ color: "rgb(79 70 229)", animation: "dwGearSpin 1.6s linear infinite" }}
+                            title="이 파일에서 AI 튜닝 진행중" />
+                        )}
                         {canDelete && (
                           <button
                             onClick={e => { e.stopPropagation(); deleteFile(f.id); }}
@@ -1070,7 +1105,7 @@ export default function DebugWorkspace() {
                   <ErrorsView items={errors} highlightedId={highlightedErrorId}
                     refMap={errorRefs} />
                 )}
-                {tabLoading !== tab && tab === "queries" && <QueriesView items={queries} />}
+                {tabLoading !== tab && tab === "queries" && <QueriesView items={queries} fileId={selectedId} />}
                 {tabLoading !== tab && tab === "events" && <EventsView items={events} />}
                 {tabLoading !== tab && tab === "parameters" && <ParametersView sections={parameters} />}
                 {tabLoading !== tab && tab === "tables" && <TablesView items={tables} />}
@@ -1722,11 +1757,42 @@ function ErrorsView({ items, highlightedId, refMap }: {
 // =================================================================
 // v0.84 - 쿼리 / 이벤트 / 파라미터 뷰
 // =================================================================
-function QueriesView({ items }: { items: any[] }) {
+function QueriesView({ items, fileId }: { items: any[]; fileId?: number | null }) {
   const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const [filter, setFilter] = useState<string>("");
   const [opFilter, setOpFilter] = useState<string>("");
   const [slowOnly, setSlowOnly] = useState(false);
+  // v3.26.10_hotfix_061 - 튜닝완료만 보기 필터
+  const [tunedOnly, setTunedOnly] = useState(false);
+  // v3.26.10_hotfix_059 - 진행중 AI 튜닝 query_id (서버 /in-progress, hotfix_057)
+  //   펼침이 닫혀 있어도 레코드 줄에 "튜닝중" 표시.
+  //   화면 이동/새로고침/다른 개발자 튜닝까지 보임 (서버 기준).
+  const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
+  // v3.26.10_hotfix_060 - AI 튜닝 완료된 query_id (✨ 뱃지)
+  const [tunedIds, setTunedIds] = useState<Set<number>>(new Set());
+
+  useEffect(() => {
+    let alive = true;
+    async function poll() {
+      try {
+        const { data } = await api.get("/query-tuning/in-progress", { timeout: 10000 });
+        if (!alive) return;
+        setRunningIds(new Set(data?.query_ids || []));
+      } catch { /* 폴링은 조용히 실패 */ }
+      // v3.26.10_hotfix_060 - 완료된 튜닝 목록 (✨ 뱃지)
+      if (fileId != null) {
+        try {
+          const { data } = await api.get(`/query-tuning/tuned-ids/${fileId}`, { timeout: 10000 });
+          if (!alive) return;
+          setTunedIds(new Set(data?.query_ids || []));
+        } catch { /* 조용히 */ }
+      }
+    }
+    poll();
+    const t = setInterval(poll, 4000);
+    return () => { alive = false; clearInterval(t); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileId]);
   
   if (items.length === 0) {
     return <div className="text-center py-6 text-muted text-xs">추출된 쿼리가 없습니다.</div>;
@@ -1740,6 +1806,7 @@ function QueriesView({ items }: { items: any[] }) {
     )) return false;
     if (opFilter && q.operation !== opFilter) return false;
     if (slowOnly && (q.laptime_ms || 0) < 100) return false;
+    if (tunedOnly && !tunedIds.has(q.id)) return false;  // v3.26.10_hotfix_061
     return true;
   });
 
@@ -1747,10 +1814,33 @@ function QueriesView({ items }: { items: any[] }) {
   
   return (
     <div className="space-y-2">
+      {/* v3.26.10_hotfix_059 - 튜닝중 진행바 애니메이션 */}
+      <style>{`
+        .qv-runbar{ height:100%; width:38%; background:rgb(79 70 229); border-radius:2px;
+          animation:qvSlide 1.2s ease-in-out infinite; }
+        @keyframes qvSlide{ 0%{ margin-left:-38%; } 100%{ margin-left:100%; } }
+      `}</style>
       {/* 통계 + 필터 */}
       <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-border text-[11px]">
         <span className="text-muted">총 {items.length}건 · 총 {totalLap}ms</span>
+        {(() => {
+          const n = items.filter((q) => runningIds.has(q.id)).length;
+          return n > 0 ? (
+            <span className="text-[10px] font-semibold flex items-center gap-1"
+              style={{ color: "rgb(79 70 229)" }}>
+              <Loader2 size={10} className="animate-spin" /> AI 튜닝중 {n}건
+            </span>
+          ) : null;
+        })()}
         <div className="flex gap-1 ml-auto">
+          {/* v3.26.10_hotfix_061 - 전체 (필터 초기화) */}
+          <button onClick={() => { setOpFilter(""); setSlowOnly(false); setTunedOnly(false); }}
+            className="text-[10px] px-2 py-0.5 rounded-sm border transition"
+            style={{
+              background: !opFilter && !slowOnly && !tunedOnly ? "rgb(100 116 139)" : "transparent",
+              color: !opFilter && !slowOnly && !tunedOnly ? "white" : "rgb(100 116 139)",
+              borderColor: "rgb(100 116 139)",
+            }}>전체</button>
           {["INSERT", "UPDATE", "DELETE", "SELECT"].map(op => (
             <button key={op} onClick={() => setOpFilter(opFilter === op ? "" : op)}
               className="text-[10px] px-2 py-0.5 rounded-sm border transition"
@@ -1767,6 +1857,14 @@ function QueriesView({ items }: { items: any[] }) {
               color: slowOnly ? "white" : "rgb(217 119 6)",
               borderColor: "rgb(217 119 6)",
             }}>느린 쿼리</button>
+          {/* v3.26.10_hotfix_061 - 튜닝완료만 조회 */}
+          <button onClick={() => setTunedOnly(!tunedOnly)}
+            className="text-[10px] px-2 py-0.5 rounded-sm border transition"
+            style={{
+              background: tunedOnly ? "rgb(13 148 136)" : "transparent",
+              color: tunedOnly ? "white" : "rgb(13 148 136)",
+              borderColor: "rgb(13 148 136)",
+            }}>✨ 튜닝완료{tunedIds.size > 0 ? ` ${tunedIds.size}` : ""}</button>
         </div>
         <input value={filter} onChange={e => setFilter(e.target.value)}
           placeholder="Statement-Id / 테이블 / SQL 검색"
@@ -1776,7 +1874,8 @@ function QueriesView({ items }: { items: any[] }) {
       {filtered.map(q => {
         const isOpen = !!expanded[q.id];
         return (
-          <div key={q.id} className="border border-border rounded text-[11px] overflow-hidden">
+          <div key={q.id} className="border rounded text-[11px] overflow-hidden"
+            style={{ borderColor: "rgb(100 116 139 / 0.5)" }}>{/* v3.26.10_hotfix_062 - 테두리 강조 */}
             <div onClick={() => setExpanded(e => ({...e, [q.id]: !isOpen}))}
               className="cursor-pointer p-2 flex items-center gap-2 hover:bg-surface2/40 transition-colors">
               {isOpen ? <ChevronDown size={11} className="text-muted" /> : <ChevronRight size={11} className="text-muted" />}
@@ -1807,6 +1906,19 @@ function QueriesView({ items }: { items: any[] }) {
                   title="암호화 적용">암</span>
               )}
               <span className="ml-auto flex items-center gap-2">
+                {!runningIds.has(q.id) && tunedIds.has(q.id) && (
+                  <span className="text-[9px] font-semibold flex items-center gap-1 px-1.5 py-0.5 rounded-sm"
+                    style={{ background: "rgb(13 148 136 / 0.12)", color: "rgb(13 148 136)" }}
+                    title="AI 튜닝 완료 — 펼치면 결과 확인">
+                    ✨ 튜닝완료
+                  </span>
+                )}
+                {runningIds.has(q.id) && (
+                  <span className="text-[9px] font-semibold flex items-center gap-1 px-1.5 py-0.5 rounded-sm"
+                    style={{ background: "rgb(79 70 229 / 0.1)", color: "rgb(79 70 229)" }}>
+                    <Loader2 size={9} className="animate-spin" /> AI 튜닝중
+                  </span>
+                )}
                 {q.laptime_ms !== null && (
                   <span className="text-[10px] tabular-nums font-bold"
                     style={{ color: q.laptime_ms > 100 ? "rgb(220 38 38)" :
@@ -1817,6 +1929,13 @@ function QueriesView({ items }: { items: any[] }) {
                 <span className="text-[10px] text-muted mono">{q.timestamp}</span>
               </span>
             </div>
+
+            {/* v3.26.10_hotfix_059 - 튜닝 진행바 (접힘/펼침 무관 표시) */}
+            {runningIds.has(q.id) && (
+              <div style={{ height: 3, overflow: "hidden", background: "rgb(79 70 229 / 0.12)" }}>
+                <div className="qv-runbar" />
+              </div>
+            )}
 
             {/* 펼침 - v3.25.8: 2분할 (좌: SQL 본문 / 우: AI 튜닝) */}
             {isOpen && (

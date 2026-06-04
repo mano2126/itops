@@ -8,6 +8,7 @@ import Dashboard from "./pages/Dashboard";
 import OpsDashboard from "./pages/ops/OpsDashboard";
 import AssetDashboard from "./pages/ops/AssetDashboard";
 import AssetList from "./pages/ops/AssetList";
+import RackMapView from "./pages/ops/RackMapView";  // v3.26.3_hotfix_040 - 전산실 실장도
 import EOSAlert from "./pages/ops/EOSAlert";
 import CircuitList from "./pages/ops/CircuitList";
 import ImportExcel from "./pages/ops/ImportExcel";
@@ -44,6 +45,7 @@ import DataModelImport from "./pages/dev/DataModelImport";
 import DebugWorkspace from "./pages/dev/DebugWorkspace";
 import DebugDictionary from "./pages/dev/DebugDictionary";
 import AdvisorWorkspace from "./pages/dev/AdvisorWorkspace";  // v3.25.0
+import QueryTuner from "./pages/dev/QueryTuner";  // v3.26.0_hotfix_023
 
 // 관리
 import AuditLog from "./pages/admin/AuditLog";
@@ -78,6 +80,7 @@ export default function App() {
         <Route path="ops" element={<OpsDashboard />} />
         <Route path="ops/assets/dashboard" element={<AssetDashboard />} />
         <Route path="ops/assets" element={<AssetList />} />
+        <Route path="ops/assets/rackmap" element={<RackMapView />} />  {/* v3.26.3_hotfix_040 */}
         <Route path="ops/circuits" element={<CircuitList />} />
         <Route path="ops/eos" element={<EOSAlert />} />
         <Route path="ops/import" element={<ImportExcel />} />
@@ -122,6 +125,8 @@ export default function App() {
         <Route path="dev/data-models/import" element={<DataModelImport />} />
         {/* v3.25.0 - AI 분석 워크스페이스 */}
         <Route path="dev/advisor/:fileId" element={<AdvisorWorkspace />} />
+        {/* v3.26.0_hotfix_023 - 개발자용 Query 튜너 */}
+        <Route path="dev/query-tuner" element={<QueryTuner />} />
 
         {/* ──────── 관리자 ──────── */}
         <Route path="admin/users" element={<UserManagement />} />

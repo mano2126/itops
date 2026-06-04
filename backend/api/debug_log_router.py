@@ -37,7 +37,7 @@ from parsers.debug_log_parser import parse_debug_log, ORA_CATALOG
 router = APIRouter(prefix="/api/debug-logs", tags=["debug-logs"])
 
 # v3.18 - 분석 캐시 버전. 알고리즘 변경 시 bump → 기존 캐시 자동 무효화
-_CACHE_VERSION = "3.24.5"
+_CACHE_VERSION = "3.26.1"  # v3.26.1_hotfix_038 - transaction 에 한글명(name_kr) + 출력 다건(multidata) 추가
 
 # v3.20 - 파일 상세(헤더+counts+guids) 응답 메모리 캐시 (60초 TTL)
 # 키: f"detail:{file_id}:{user_id}" → (timestamp, response_dict)
@@ -203,6 +203,71 @@ def invalidate_dict_cache():
     """사전 import/add/replace/delete 직후 호출. 다음 요청 때 재빌드."""
     _dict_cache.dirty = True
     print("[사전 캐시] 무효화됨 (다음 요청 시 재빌드)")
+
+
+# ──────────────────────────────────────────────────────────────
+# v3.26.1_hotfix_038 - 변수 한글명 매핑 헬퍼 (모듈 레벨).
+#   기존엔 get_operation_detail 안의 지역 함수였으나, transaction
+#   INPUT/OUTPUT 에도 한글명이 필요해 모듈 레벨로 추출해 공용화한다.
+#   make_kr_mappers(term_dict, code_dict) 가 (_name_kr, _value_kr)
+#   메모이즈 클로저 한 쌍을 돌려준다.
+def _kr_normalize_var(name):
+    return re.sub(r'_[vn]\d+$', '', (name or '').lower())
+
+def _kr_snake_to_camel(s):
+    s = re.sub(r'_[vn]\d+$', '', s)
+    parts = s.split("_")
+    if len(parts) <= 1:
+        return s
+    return parts[0] + "".join(p.capitalize() for p in parts[1:])
+
+def _kr_camel_to_snake(s):
+    return re.sub(r'(?<!^)(?=[A-Z])', '_', s).lower()
+
+def make_kr_mappers(term_dict, code_dict):
+    """term_dict/code_dict 로 (_name_kr, _value_kr) 메모이즈 함수 쌍 생성."""
+    _name_memo = {}
+    def _name_kr(name):
+        if name is None:
+            return None
+        if name in _name_memo:
+            return _name_memo[name]
+        ln = (name or "").lower()
+        norm = _kr_normalize_var(name)
+        candidates = [ln, norm, _kr_snake_to_camel(norm).lower(), _kr_camel_to_snake(norm)]
+        seen = set()
+        result = None
+        for cand in candidates:
+            if not cand or cand in seen:
+                continue
+            seen.add(cand)
+            for cat in ("TERM", "WORD"):
+                if (cat, cand) in term_dict:
+                    result = term_dict[(cat, cand)]
+                    break
+            if result:
+                break
+        _name_memo[name] = result
+        return result
+    _value_memo = {}
+    def _value_kr(name, value):
+        if not value:
+            return None
+        key = (name, value)
+        if key in _value_memo:
+            return _value_memo[key]
+        v = value.strip()
+        norm = _kr_normalize_var(name)
+        result = None
+        for cand in [norm, _kr_snake_to_camel(norm).lower(), _kr_camel_to_snake(norm)]:
+            r = code_dict.get((cand, v))
+            if r:
+                result = r
+                break
+        _value_memo[key] = result
+        return result
+    return _name_kr, _value_kr
+
 
 
 # 업로드 보관 경로
@@ -2012,10 +2077,63 @@ def get_operations(
     )
     
     param_count = 0
+    # v3.26.0_hotfix_037 / v3.26.1_hotfix_038 - 트랜잭션 레벨 INPUT/OUTPUT.
+    #   파서가 section=REQ_BIZ(입력)/RES_BIZ(출력)/JSON/MULTIDATA 로
+    #   분류해 둠. 트랜잭션 전체의 입력·출력을 모아 transaction 에 싣는다.
+    #   hotfix_038: 변수 한글명(name_kr/value_kr) + 출력 다건(multidata).
+    txn_input_params: list = []
+    txn_output_params: list = []
+    txn_input_json: list = []
+    txn_output_multidata: list = []   # v3.26.1_hotfix_038 - 출력 다건(표)
+    _txn_in_seen: set = set()
+    _txn_out_seen: set = set()
+    # v3.26.1_hotfix_038 - 한글 매퍼 (모듈 헬퍼 재사용)
+    _txn_term_dict, _txn_code_dict, _ = _dict_cache.get(db)
+    _txn_name_kr, _txn_value_kr = make_kr_mappers(_txn_term_dict, _txn_code_dict)
     for row in param_stream:
         line_no, section, name, value = row
         param_count += 1
         line = line_no
+        # v3.26.0_hotfix_037 / hotfix_038 - 트랜잭션 입출력 누적
+        _su = (section or "").upper()
+        if _su == "JSON":
+            if value and len(txn_input_json) < 50:
+                txn_input_json.append({"line_no": line_no, "json_text": value})
+        elif _su == "MULTIDATA":
+            # v3.26.1_hotfix_038 - 출력 다건(표). 파서가 JSON 으로 저장.
+            try:
+                _md = _json.loads(value or "{}")
+                _cols = _md.get("columns") or []
+                txn_output_multidata.append({
+                    "line_no": line_no,
+                    "label": _md.get("label") or name,
+                    "columns": _cols,
+                    "columns_kr": [_txn_name_kr(c) for c in _cols],
+                    "rows": _md.get("rows") or [],
+                    "total_rows": _md.get("total_rows", len(_md.get("rows") or [])),
+                    "truncated": _md.get("truncated", False),
+                })
+            except Exception:
+                pass
+        elif _su in ("REQ_BIZ", "LDATA_IN", "TRAN_PARAMETER", "TRAN_EXT_PARAMETER") \
+                or "REQ" in _su or "INPUT" in _su:
+            if name and (name not in _txn_in_seen):
+                _txn_in_seen.add(name)
+                txn_input_params.append({
+                    "name": name, "value": value,
+                    "name_kr": _txn_name_kr(name),
+                    "value_kr": _txn_value_kr(name, value),
+                    "line_no": line_no,
+                })
+        elif _su in ("RES_BIZ", "LDATA_OUT") or "RES" in _su or "RESULT" in _su:
+            if name and (name not in _txn_out_seen):
+                _txn_out_seen.add(name)
+                txn_output_params.append({
+                    "name": name, "value": value,
+                    "name_kr": _txn_name_kr(name),
+                    "value_kr": _txn_value_kr(name, value),
+                    "line_no": line_no,
+                })
         
         while start_idx < n_ops and ops_by_start[start_idx].start_line <= line:
             o = ops_by_start[start_idx]
@@ -2280,8 +2398,35 @@ def get_operations(
     _t_total = (_time.time() - _t0) * 1000
     _m_end = _mem_mb()
     
+    # v3.26.0_hotfix_037 - 트랜잭션 레벨 INPUT/OUTPUT.
+    #   트랜잭션명 = operation 트리의 루트(부모 없는 최상위) op 이름.
+    #   여러 루트면 첫 번째, 없으면 primary_service_korean 폴백.
+    _root_ops = [r for r in result if not r.get("parent_seq")]
+    _txn_name = None
+    if _root_ops:
+        _txn_name = _root_ops[0].get("operation_name")
+    if not _txn_name:
+        _txn_name = getattr(file_obj, "primary_service_korean", None) or "트랜잭션"
+    _txn_tran_id = getattr(file_obj, "primary_service", None)
+    transaction = {
+        "name": _txn_name,
+        "tran_id": _txn_tran_id,
+        "input": {
+            "params": txn_input_params,
+            "json": txn_input_json,
+            "param_count": len(txn_input_params),
+        },
+        "output": {
+            "params": txn_output_params,
+            "param_count": len(txn_output_params),
+            "multidata": txn_output_multidata,
+            "multidata_count": len(txn_output_multidata),
+        },
+    }
+
     response = {
         "operations": result,
+        "transaction": transaction,
         "insights": {
             "summary": {
                 "total_operations": len(result),

@@ -97,6 +97,30 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="존재하지 않거나 비활성화된 계정입니다.",
         )
+
+    # ──────────────────────────────────────────────────────────
+    # v3.26.0_hotfix_030 - 개발/테스트 단계: 전체 ADMIN.
+    #   본부장님 지시: 개발 중 모든 사용자에게 관리자 권한.
+    #   require_roles / require_teams / can_modify_asset 가 모두
+    #   current_user.role 을 보므로, 여기서 role 만 ADMIN 으로
+    #   덮으면 모든 권한 검증이 일괄 통과한다.
+    #
+    #   ※ DB 영구 변경 방지: db.expunge() 로 ORM 세션에서 분리한
+    #     뒤 role 을 덮는다. 분리된 객체는 이후 어느 라우터가
+    #     db.commit() 을 호출해도 DB 의 users.role 에 반영되지
+    #     않는다. DB 의 실제 role 값은 그대로 보존된다.
+    #
+    #   ※ 운영 전환 시: 아래 DEV_ALL_ADMIN 블록을 통째로 제거
+    #     (또는 DEV_ALL_ADMIN = False).
+    # ──────────────────────────────────────────────────────────
+    DEV_ALL_ADMIN = True
+    if DEV_ALL_ADMIN and user.role != ROLE_ADMIN:
+        try:
+            db.expunge(user)  # 세션에서 분리 → 이후 commit 무영향
+        except Exception:
+            pass
+        user.role = ROLE_ADMIN
+
     return user
 
 

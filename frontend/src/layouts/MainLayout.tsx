@@ -8,7 +8,7 @@ import {
   PanelLeftClose, PanelLeftOpen,
   HardDrive, ClipboardList, Bug, Activity, Search, Bell, Settings, BookOpen,
   Database, Globe, FileSearch, ShieldAlert, BarChart3, ScrollText, UserCog,
-  Terminal,
+  Terminal, Wand2,
 } from "lucide-react";
 
 const themes: { value: Theme; label: string; color: string }[] = [
@@ -157,7 +157,12 @@ export default function MainLayout() {
   const path = location.pathname;
   const inOps      = path.startsWith("/ops");
   const inSecurity = path === "/security" || path.startsWith("/security/");
-  const inDev      = path === "/dev" || path.startsWith("/dev/");
+  // v3.26.0_hotfix_025 - 디버그 사전·데이터 모델은 시스템 관리로 이동.
+  // 해당 경로(/dev/debug-dict, /dev/data-models)에서는 IT개발이 아니라
+  // 시스템 관리가 열려야 하므로 inDev 에서 제외한다.
+  const inDev      = (path === "/dev" || path.startsWith("/dev/"))
+                     && !path.startsWith("/dev/debug-dict")
+                     && !path.startsWith("/dev/data-models");
   const inAdmin    = path.startsWith("/admin");
   const inAssets   = path.startsWith("/ops/assets") || path === "/ops/circuits" || path === "/ops/eos";
 
@@ -199,7 +204,12 @@ export default function MainLayout() {
     nav("/login");
   }
 
-  const isAdmin = user?.role === "ADMIN";
+  // v3.26.0_hotfix_025 - 본부장님 지시: 당분간(개발·테스트 단계) 로그인한
+  // 모든 사용자가 모든 메뉴를 볼 수 있도록 임시로 전체 ADMIN 처리.
+  // ※ 운영 전환 시 아래 한 줄을 원래대로 복원:
+  //    const isAdmin = user?.role === "ADMIN";
+  // DB 의 사용자 role 값은 건드리지 않음 - 메뉴 표시만 임시 개방.
+  const isAdmin = true;
   const currentTheme = themes.find((t) => t.value === theme)!;
 
   return (
@@ -244,6 +254,7 @@ export default function MainLayout() {
               <TreeBranch title="자산관리" icon={HardDrive} depth={1} autoOpen={inAssets}>
                 <TreeLeaf to="/ops/assets/dashboard" icon={LayoutDashboard} label="자산 대시보드" depth={2} />
                 <TreeLeaf to="/ops/assets" end icon={Server} label="서버/네트워크/스토리지" depth={2} />
+                <TreeLeaf to="/ops/assets/rackmap" icon={HardDrive} label="전산실 실장도" depth={2} />  {/* v3.26.3_hotfix_040 */}
                 <TreeLeaf to="/ops/circuits" icon={Network} label="회선" depth={2} />
                 <TreeLeaf to="/ops/eos" icon={AlertTriangle} label="EOS 알람" depth={2} />
                 <TreeLeaf to="/ops/import" icon={Upload} label="엑셀 import" depth={2} />
@@ -284,10 +295,10 @@ export default function MainLayout() {
               </TreeBranch>
               
               <TreeBranch title="시스템" icon={Settings} depth={1}
-                autoOpen={path === "/security/alerts" || path === "/security/settings" || path === "/security/admin" || path === "/security/logs" || path === "/security/apiclient"}>
+                autoOpen={path === "/security/alerts" || path === "/security/settings" || path === "/security/logs" || path === "/security/apiclient"}>
                 <TreeLeaf to="/security/alerts" icon={Bell} label="알림" depth={2} />
                 <TreeLeaf to="/security/settings" icon={Settings} label="시스템 설정" depth={2} />
-                <TreeLeaf to="/security/admin" icon={UserCog} label="사용자/본부/부서 관리" depth={2} />
+                {/* v3.26.0_hotfix_016 - "사용자/본부/부서 관리" 는 시스템 관리 대메뉴로 이동 */}
                 <TreeLeaf to="/security/logs" icon={ScrollText} label="SSK 로그" depth={2} />
                 <TreeLeaf to="/security/apiclient" icon={Terminal} label="API 클라이언트" depth={2} />
               </TreeBranch>
@@ -296,26 +307,35 @@ export default function MainLayout() {
             {/* IT개발 */}
             <TreeBranch title="IT개발" icon={Code2} depth={0} autoOpen={inDev}>
               <TreeLeaf to="/dev" end icon={LayoutDashboard} label="대시보드" depth={1} />
-              <TreeBranch title="Debug 진행" icon={Bug} depth={1}
-                autoOpen={path.startsWith("/dev/debug")}>
-                <TreeLeaf to="/dev/debug" icon={FileText} label="로그분석하기" depth={2} />
-                <TreeLeaf to="/dev/debug-dict" icon={BookOpen} label="디버그 사전" depth={2} />
-              </TreeBranch>
-              <TreeBranch title="데이터 모델" icon={Database} depth={1}
-                autoOpen={path.startsWith("/dev/data-models")}>
-                <TreeLeaf to="/dev/data-models/list" icon={Database} label="테이블 카탈로그" depth={2} />
-                <TreeLeaf to="/dev/data-models/import" icon={Upload} label="엑셀 업로드" depth={2} />
-              </TreeBranch>
+              {/* v3.26.0_hotfix_025 - Debug 진행 브랜치 해체: 디버그 사전이
+                  시스템 관리로 이동하여 하위가 1개뿐 → 로그분석하기를 leaf 로 */}
+              <TreeLeaf to="/dev/debug" icon={Bug} label="로그분석하기" depth={1} />
+              {/* v3.26.0_hotfix_023 - 개발자용 Query 튜너 */}
+              <TreeLeaf to="/dev/query-tuner" icon={Wand2} label="Query 튜너" depth={1} />
             </TreeBranch>
 
             {/* 시스템 관리 (관리자만) */}
             {isAdmin && (
-              <TreeBranch title="시스템 관리" icon={Users} depth={0} autoOpen={inAdmin}>
-                <TreeLeaf to="/admin/users" icon={Users} label="사용자 관리" depth={1} />
+              <TreeBranch title="시스템 관리" icon={Users} depth={0}
+                autoOpen={inAdmin || path === "/security/admin"
+                  || path.startsWith("/dev/debug-dict")
+                  || path.startsWith("/dev/data-models")}>
+                {/* v3.26.0_hotfix_020 - "사용자 관리" → "사용자 조회" (순수 조회 화면) */}
+                <TreeLeaf to="/admin/users" icon={Users} label="사용자 조회" depth={1} />
+                {/* v3.26.0_hotfix_016 - 정보보호에서 이동: 사용자·부서 관리 */}
+                <TreeLeaf to="/security/admin" icon={UserCog} label="사용자·부서 관리" depth={1} />
                 <TreeLeaf to="/admin/audit" icon={FileText} label="감사 로그" depth={1} />
                 <TreeLeaf to="/admin/logs" icon={ScrollText} label="시스템 로그" depth={1} />
-                {/* v3.25.0 - 시스템 설정 (Ollama/AI 관리 등) */}
-                <TreeLeaf to="/admin/system-settings" icon={Settings} label="시스템 설정" depth={1} />
+                {/* v3.26.0_hotfix_016 - "시스템 설정" → "공통 설정" 으로 이름 변경 */}
+                <TreeLeaf to="/admin/system-settings" icon={Settings} label="공통 설정" depth={1} />
+                {/* v3.26.0_hotfix_025 - IT개발에서 이동: 디버그 사전 */}
+                <TreeLeaf to="/dev/debug-dict" icon={BookOpen} label="디버그 사전" depth={1} />
+                {/* v3.26.0_hotfix_025 - IT개발에서 이동: 데이터 모델 */}
+                <TreeBranch title="데이터 모델" icon={Database} depth={1}
+                  autoOpen={path.startsWith("/dev/data-models")}>
+                  <TreeLeaf to="/dev/data-models/list" icon={Database} label="테이블 카탈로그" depth={2} />
+                  <TreeLeaf to="/dev/data-models/import" icon={Upload} label="엑셀 업로드" depth={2} />
+                </TreeBranch>
               </TreeBranch>
             )}
 

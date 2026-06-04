@@ -2,7 +2,7 @@ import { useState, FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useApp, Theme } from "../store";
 import api from "../api/client";
-import { Lock, User as UserIcon, Palette } from "lucide-react";
+import { Lock, User as UserIcon, Palette, Info } from "lucide-react";
 
 const themes: { value: Theme; label: string; description: string }[] = [
   { value: "capital", label: "Capital Red", description: "롯데 빨강 (기본)" },
@@ -14,7 +14,8 @@ const themes: { value: Theme; label: string; description: string }[] = [
 export default function Login() {
   const nav = useNavigate();
   const { setUser, theme, setTheme } = useApp();
-  const [userId, setUserId] = useState("admin");
+  // v3.26.0_hotfix_014 - 기본값 "admin" 제거. 직원이 본인 이름 입력.
+  const [userId, setUserId] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -108,6 +109,23 @@ export default function Login() {
         <form onSubmit={handleSubmit} className="card p-8">
           <h2 className="font-display font-semibold text-lg mb-6">로그인</h2>
 
+          {/* v3.26.0_hotfix_014 - 개발/테스트 단계 로그인 안내 */}
+          <div className="mb-5 px-3 py-2.5 rounded-md bg-brand/8 border border-brand/25 flex items-start gap-2">
+            <Info size={15} className="text-brand mt-0.5 shrink-0" />
+            <div className="text-[12px] leading-relaxed">
+              <span className="font-semibold text-brand">개발 · 테스트 단계 안내</span>
+              <br />
+              <span className="text-muted">아이디</span>
+              {" : 본인 "}
+              <span className="font-semibold">이름</span>
+              {" (예: 홍길동)"}
+              <br />
+              <span className="text-muted">비밀번호</span>
+              {" : "}
+              <span className="font-mono font-semibold">1</span>
+            </div>
+          </div>
+
           <div className="mb-4">
             <label className="label">아이디</label>
             <div className="relative">
@@ -120,6 +138,7 @@ export default function Login() {
                 className="input pl-10"
                 value={userId}
                 onChange={(e) => setUserId(e.target.value)}
+                placeholder="본인 이름 (예: 홍길동)"
                 autoFocus
                 required
               />
@@ -138,6 +157,7 @@ export default function Login() {
                 className="input pl-10"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                placeholder="1"
                 required
               />
             </div>
@@ -158,10 +178,12 @@ export default function Login() {
           </button>
         </form>
 
+        {/* v3.26.0_hotfix_014 - 하단 안내: 개발 단계 비밀번호 정책 */}
         <p className="text-center text-xs text-muted mt-6">
-          최초 관리자 : <span className="font-mono">admin / Admin@2026!</span>
+          개발 · 테스트 단계에서는 모든 사용자의 비밀번호가{" "}
+          <span className="font-mono font-semibold">1</span> 로 설정되어 있습니다.
           <br />
-          로그인 후 즉시 비밀번호를 변경하세요.
+          운영 전환 시 비밀번호 정책이 별도 안내됩니다.
         </p>
       </div>
     </div>

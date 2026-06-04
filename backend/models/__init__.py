@@ -22,6 +22,8 @@ from .system_setting import SystemSetting, DEFAULT_SETTINGS
 from .advisor import AdvisorFinding, AdvisorFeedback, AdvisorUsageStat
 from .query_tuning import QueryTuning  # v3.25.8
 from .mdd_namespace_color import MddNamespaceColor  # v3.26.0
+from .upload_history import UploadHistory  # v3.26.0_hotfix_026
+from .rack import Rack, RackDevice  # v3.26.3_hotfix_040 - 전산실 실장도
 
 __all__ = [
     "User", "AuditLog",
@@ -38,4 +40,6 @@ __all__ = [
     # v3.25.0
     "SystemSetting", "DEFAULT_SETTINGS",
     "AdvisorFinding", "AdvisorFeedback", "AdvisorUsageStat",
+    "UploadHistory",  # v3.26.0_hotfix_026
+    "Rack", "RackDevice",  # v3.26.3_hotfix_040
 ]

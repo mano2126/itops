@@ -8,6 +8,12 @@ v3.25.8 - 본부장님 요청:
   5. /providers                  - 사용 가능한 AI provider 목록
   6. /health                     - 현재 provider 헬스체크
 
+v3.26.0_hotfix_022 (2026-05-14) - 개발자용 Query 튜너:
+  7. /tune-direct      - SQL 직접 입력 즉석 튜닝 (DebugLogQuery 무관)
+  8. /ai-profiles      - 등록된 AI 프로필 목록 (드롭다운용)
+  9. /test-connection  - 지정 AI 연결 테스트
+  AI override + 통계정보 반영 지원.
+
 v3.25.8_hotfix_001 (2026-05-14):
   - UNIQUE constraint failed: query_tunings.query_id 본질 해결
   - 본부장님 인계 #1 본질: 같은 query_id 에 대해 동시 호출/중복 클릭/
@@ -15,6 +21,7 @@ v3.25.8_hotfix_001 (2026-05-14):
     INSERT 시도 → IntegrityError 잡으면 rollback 후 SELECT 로 기존 row 확보.
 """
 import json as _json
+import threading
 from datetime import datetime
 from typing import Optional, List
 
@@ -32,10 +39,83 @@ from models.query_tuning import QueryTuning
 from services.query_rule_engine import (
     analyze_query, summarize_issues, get_rule_metadata, RULES,
 )
-from services.ai_provider import get_provider, list_available_providers
+from services.ai_provider import (
+    get_provider, list_available_providers,
+    build_provider_from_override, list_ai_profiles,  # v3.26.0_hotfix_022
+)
 
 
 router = APIRouter(prefix="/api/query-tuning", tags=["query-tuning"])
+
+
+# ============================================================
+# v3.26.10_hotfix_057 - AI 튜닝 진행 상태 추적
+#   문제: POST /tune 이 동기(LLM 완료까지 블록)라 화면을 떠나면
+#         진행 여부를 알 수 없음.
+#   해결: 모듈 전역 dict 에 진행중 query_id 기록 (스레드 안전).
+#         GET /in-progress 로 목록 조회 → 프론트가 레코드 줄에
+#         "튜닝중" 상태바 표시 + 폴링.
+#   주의: 단일 uvicorn 프로세스 전제 (ITOps 표준 실행 방식).
+# ============================================================
+_TUNING_LOCK = threading.Lock()
+_TUNING_IN_PROGRESS: dict = {}  # query_id -> {file_id, started_at, user}
+
+
+def _tuning_start(query_id: int, file_id, user_name: str) -> bool:
+    """진행 등록. 이미 진행중이면 False (중복 요청 가드)."""
+    with _TUNING_LOCK:
+        if query_id in _TUNING_IN_PROGRESS:
+            return False
+        _TUNING_IN_PROGRESS[query_id] = {
+            "query_id": query_id,
+            "file_id": file_id,
+            "started_at": datetime.utcnow().isoformat() + "Z",
+            "user": user_name,
+        }
+        return True
+
+
+def _tuning_done(query_id: int) -> None:
+    with _TUNING_LOCK:
+        _TUNING_IN_PROGRESS.pop(query_id, None)
+
+
+@router.get("/in-progress")
+def tuning_in_progress(
+    file_id: Optional[int] = Query(None),
+    current_user: User = Depends(get_current_user),
+):
+    """진행중 AI 튜닝 목록. file_id 주면 해당 파일 것만."""
+    with _TUNING_LOCK:
+        items = list(_TUNING_IN_PROGRESS.values())
+    if file_id is not None:
+        items = [x for x in items if x.get("file_id") == file_id]
+    return {
+        "ok": True,
+        "query_ids": [x["query_id"] for x in items],
+        "items": items,
+    }
+
+
+@router.get("/tuned-ids/{file_id}")
+def tuned_query_ids(
+    file_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """v3.26.10_hotfix_060 - 해당 파일에서 AI 튜닝 완료된 query_id 목록.
+
+    쿼리 탭 레코드 줄 '튜닝완료' 뱃지용. tuned_sql 이 채워진 것만.
+    """
+    rows = (
+        db.query(QueryTuning.query_id)
+        .filter(
+            QueryTuning.file_id == file_id,
+            QueryTuning.tuned_sql.isnot(None),
+        )
+        .all()
+    )
+    return {"ok": True, "query_ids": [r[0] for r in rows]}
 
 
 # ============================================================
@@ -314,59 +394,71 @@ def tune_query(
             "tuning": qt.to_dict(),
         }
 
-    # 룰이 감지한 이슈 (있으면 LLM 프롬프트에 힌트로 전달)
-    issues = []
-    if qt.issues_detected:
-        try:
-            issues = _json.loads(qt.issues_detected)
-        except Exception:
-            issues = []
-
-    issue_names_kr = [RULES[i]["name"] for i in issues if i in RULES]
-
-    # Provider 선택
-    provider = get_provider(db)
-    context = {
-        "primary_table": q.primary_table,
-        "operation": q.operation,
-        "laptime_ms": q.laptime_ms,
-        "issues": issue_names_kr,
-    }
-
-    print(f"[query-tuning] tune query_id={query_id} provider={provider.provider_name}")
-    result = provider.tune_query(sql, context)
-
-    if not result.get("ok"):
-        qt.llm_error = result.get("error", "")[:1000]
-        qt.llm_provider = provider.provider_name
-        qt.llm_duration_ms = result.get("duration_ms")
-        _bump_usage(db, llm_failures=1)
-        db.commit()
+    # hotfix_057: 진행 등록 — 이미 진행중이면 LLM 재호출 없이 즉시 반환
+    user_name = getattr(current_user, "name", None) or getattr(current_user, "username", "") or ""
+    if not _tuning_start(query_id, q.file_id, user_name):
         return {
-            "ok": False,
-            "error": result.get("error"),
-            "duration_ms": result.get("duration_ms"),
+            "ok": True,
+            "in_progress": True,
+            "message": "이미 AI 튜닝이 진행중입니다.",
             "tuning": qt.to_dict(),
         }
+    try:
+        # 룰이 감지한 이슈 (있으면 LLM 프롬프트에 힌트로 전달)
+        issues = []
+        if qt.issues_detected:
+            try:
+                issues = _json.loads(qt.issues_detected)
+            except Exception:
+                issues = []
 
-    # 캐시 저장
-    qt.tuned_sql = result.get("tuned_sql", "")
-    qt.tuning_explanation = result.get("explanation", "")
-    qt.llm_provider = provider.provider_name
-    qt.llm_model = result.get("model", "")[:64]
-    qt.llm_tuned_at = datetime.utcnow()
-    qt.llm_duration_ms = result.get("duration_ms")
-    qt.llm_error = None
+        issue_names_kr = [RULES[i]["name"] for i in issues if i in RULES]
 
-    _bump_usage(db, llm_calls=1, llm_ms=result.get("duration_ms") or 0)
-    db.commit()
-    db.refresh(qt)
+        # Provider 선택
+        provider = get_provider(db)
+        context = {
+            "primary_table": q.primary_table,
+            "operation": q.operation,
+            "laptime_ms": q.laptime_ms,
+            "issues": issue_names_kr,
+        }
 
-    return {
-        "ok": True,
-        "cached": False,
-        "tuning": qt.to_dict(),
-    }
+        print(f"[query-tuning] tune query_id={query_id} provider={provider.provider_name}")
+        result = provider.tune_query(sql, context)
+
+        if not result.get("ok"):
+            qt.llm_error = result.get("error", "")[:1000]
+            qt.llm_provider = provider.provider_name
+            qt.llm_duration_ms = result.get("duration_ms")
+            _bump_usage(db, llm_failures=1)
+            db.commit()
+            return {
+                "ok": False,
+                "error": result.get("error"),
+                "duration_ms": result.get("duration_ms"),
+                "tuning": qt.to_dict(),
+            }
+
+        # 캐시 저장
+        qt.tuned_sql = result.get("tuned_sql", "")
+        qt.tuning_explanation = result.get("explanation", "")
+        qt.llm_provider = provider.provider_name
+        qt.llm_model = result.get("model", "")[:64]
+        qt.llm_tuned_at = datetime.utcnow()
+        qt.llm_duration_ms = result.get("duration_ms")
+        qt.llm_error = None
+
+        _bump_usage(db, llm_calls=1, llm_ms=result.get("duration_ms") or 0)
+        db.commit()
+        db.refresh(qt)
+
+        return {
+            "ok": True,
+            "cached": False,
+            "tuning": qt.to_dict(),
+        }
+    finally:
+        _tuning_done(query_id)
 
 
 # ============================================================
@@ -494,3 +586,118 @@ def health_check(
     provider = get_provider(db)
     h = provider.health_check()
     return h
+
+
+# ============================================================
+# 7. Query 튜너 (v3.26.0_hotfix_022) - 개발자용 독립 SQL 튜닝 도구
+#    - SQL 직접 입력 튜닝 (DebugLogQuery 안 거침)
+#    - AI override (등록 외 다른 위치/다른 모델 선택)
+#    - 통계정보 반영
+# ============================================================
+class AiOverride(BaseModel):
+    provider: str = "ollama"
+    url: Optional[str] = None
+    model: Optional[str] = None
+    timeout_sec: Optional[int] = None
+    api_key: Optional[str] = None
+
+
+class TuneDirectRequest(BaseModel):
+    sql: str = Field(..., description="튜닝할 SQL 원문")
+    statistics: Optional[str] = Field(None, description="통계정보 텍스트 (선택)")
+    ai_override: Optional[AiOverride] = Field(None, description="AI 직접 지정 (선택)")
+
+
+@router.get("/ai-profiles")
+def get_ai_profiles(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Query 튜너 상단 드롭다운용 - 등록된 AI 프로필 목록."""
+    return {"profiles": list_ai_profiles(db)}
+
+
+@router.post("/test-connection")
+def test_connection(
+    override: AiOverride,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Query 튜너에서 지정한 AI 의 연결 테스트.
+
+    override 가 비어있으면(provider만) 등록 AI 로 테스트.
+    """
+    if override.url or override.api_key:
+        provider = build_provider_from_override(override.dict())
+    else:
+        provider = get_provider(db)
+    return provider.health_check()
+
+
+@router.post("/tune-direct")
+def tune_direct(
+    body: TuneDirectRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SQL 을 직접 입력받아 즉석 튜닝. 개발자 Query 튜너 전용.
+
+    - DebugLogQuery(file_id) 를 거치지 않음 - sql 본문 직접.
+    - ai_override 가 있으면 그 AI 로, 없으면 등록 AI(get_provider).
+    - statistics 가 있으면 프롬프트 context 에 포함 → 더 정확한 튜닝.
+    """
+    sql = (body.sql or "").strip()
+    if not sql:
+        raise HTTPException(400, "SQL 본문이 비어있어 튜닝할 수 없습니다.")
+
+    # 룰 분석 - 감지된 이슈를 LLM 힌트로 전달
+    try:
+        issues, _sev = analyze_query(sql)
+        issue_names = [RULES[i]["name"] for i in issues if i in RULES]
+    except Exception:
+        issue_names = []
+
+    # provider 선택 - override 우선
+    if body.ai_override and (body.ai_override.url or body.ai_override.api_key):
+        provider = build_provider_from_override(body.ai_override.dict())
+        used_ai = "override"
+    else:
+        provider = get_provider(db)
+        used_ai = "registered"
+
+    context = {
+        "issues": issue_names,
+        "statistics": body.statistics or "",
+    }
+
+    print(f"[query-tuner] tune-direct provider={provider.provider_name} ai={used_ai} sql_len={len(sql)}")
+    result = provider.tune_query(sql, context)
+
+    # AI 사용 통계 누적 (KB 자산 - 본부장님 인계)
+    if result.get("ok"):
+        _bump_usage(db, llm_calls=1, llm_ms=result.get("duration_ms") or 0)
+    else:
+        _bump_usage(db, llm_failures=1)
+    db.commit()
+
+    if not result.get("ok"):
+        return {
+            "ok": False,
+            "error": result.get("error"),
+            "raw_response": result.get("raw_response"),
+            "duration_ms": result.get("duration_ms"),
+            "provider": provider.provider_name,
+        }
+
+    return {
+        "ok": True,
+        "tuned_sql": result.get("tuned_sql", ""),
+        "explanation": result.get("explanation", ""),
+        "detected_issues": issue_names,
+        "model": result.get("model"),
+        "duration_ms": result.get("duration_ms"),
+        "parse_mode": result.get("parse_mode"),
+        "verdict": result.get("verdict"),
+        "provider": provider.provider_name,
+    }
+

@@ -16,6 +16,7 @@ import { useEffect, useState, useRef, useMemo, useCallback } from "react";
 import {
   Play, Pause, RotateCcw, ChevronLeft, ChevronRight,
   FileText, Search, Loader2, AlertCircle, RefreshCw,
+  Crosshair, Maximize2,
 } from "lucide-react";
 import api from "../../api/client";
 import PopupShell from "../../components/PopupShell";
@@ -116,6 +117,13 @@ export default function FlowAnimationPopup({ fileId, onClose }: Props) {
   const [speed, setSpeed] = useState(1.0);  // 0.5x ~ 3x
   const playTimerRef = useRef<number | null>(null);
 
+  // v3.26.2_hotfix_039 - 카메라 워크.
+  //   cameraMode: 'follow' = 사람을 따라가며 확대,
+  //               'fit'    = 전체를 한 화면에 축소.
+  //   재생 시작 시 자동 follow, 일시정지/처음으로 시 자동 fit.
+  //   [전체보기] 버튼으로 수동 토글도 가능.
+  const [cameraMode, setCameraMode] = useState<"follow" | "fit">("fit");
+
   // GUID 목록 로드 (재사용)
   useEffect(() => {
     let cancel = false;
@@ -186,24 +194,33 @@ export default function FlowAnimationPopup({ fileId, onClose }: Props) {
       // 끝났으면 처음부터
       setCurrentStep(0);
       setPlaying(true);
+      setCameraMode("follow");  // v3.26.2_hotfix_039
     } else {
-      setPlaying(p => !p);
+      setPlaying(p => {
+        const next = !p;
+        // v3.26.2_hotfix_039 - 재생=따라가기 / 일시정지=전체보기
+        setCameraMode(next ? "follow" : "fit");
+        return next;
+      });
     }
   }
 
   function reset() {
     setPlaying(false);
     setCurrentStep(0);
+    setCameraMode("fit");  // v3.26.2_hotfix_039 - 처음으로 = 전체보기
   }
 
   function prevStep() {
     setPlaying(false);
+    setCameraMode("follow");  // v3.26.2_hotfix_039 - 수동 이동도 따라감
     setCurrentStep(s => Math.max(0, s - 1));
   }
 
   function nextStep() {
     if (!flowData) return;
     setPlaying(false);
+    setCameraMode("follow");  // v3.26.2_hotfix_039
     setCurrentStep(s => Math.min(flowData.steps.length - 1, s + 1));
   }
 
@@ -316,8 +333,8 @@ export default function FlowAnimationPopup({ fileId, onClose }: Props) {
 
         {/* 중앙: 캔버스 + 컨트롤 */}
         <div className="flex-1 flex flex-col overflow-hidden">
-          {/* SVG 캔버스 영역 */}
-          <div className="flex-1 overflow-auto bg-white">
+          {/* SVG 캔버스 영역 - v3.26.2_hotfix_039: 카메라가 viewBox 로 줌/팬하므로 overflow 불필요 */}
+          <div className="flex-1 overflow-hidden bg-white relative">
             {loading ? (
               <div className="flex items-center justify-center h-full">
                 <Loader2 size={22} className="animate-spin text-brand" />
@@ -333,15 +350,15 @@ export default function FlowAnimationPopup({ fileId, onClose }: Props) {
                 재생할 거래 step 이 없습니다.
               </div>
             ) : (
-              <div style={{ padding: 16, minWidth: canvasWidth + 32 }}>
-                <FlowSvg
-                  flowData={flowData}
-                  currentStep={currentStep}
-                  lifelineX={lifelineX}
-                  canvasWidth={canvasWidth}
-                  actorX={actorX}
-                />
-              </div>
+              <FlowSvg
+                flowData={flowData}
+                currentStep={currentStep}
+                lifelineX={lifelineX}
+                canvasWidth={canvasWidth}
+                actorX={actorX}
+                cameraMode={cameraMode}
+                onMinimapJump={(mode) => setCameraMode(mode)}
+              />
             )}
           </div>
 
@@ -367,6 +384,20 @@ export default function FlowAnimationPopup({ fileId, onClose }: Props) {
                 </button>
                 <button onClick={nextStep} disabled={currentStep >= flowData.steps.length - 1} className="btn-ghost text-[10px]">
                   다음 <ChevronRight size={11}/>
+                </button>
+
+                {/* v3.26.2_hotfix_039 - 카메라 토글 */}
+                <button
+                  onClick={() => setCameraMode(m => m === "follow" ? "fit" : "follow")}
+                  className="btn-ghost text-[10px]"
+                  style={{
+                    background: cameraMode === "follow" ? "rgb(239 159 39)" : "rgb(100 116 139)",
+                    color: "white", fontWeight: 600,
+                  }}
+                  title={cameraMode === "follow" ? "전체보기로 전환" : "현재 단계 따라가기로 전환"}>
+                  {cameraMode === "follow"
+                    ? <><Crosshair size={11}/> 따라가는 중</>
+                    : <><Maximize2 size={11}/> 전체보기</>}
                 </button>
 
                 <span className="text-[10px] text-muted ml-3">속도</span>
@@ -506,131 +537,283 @@ export default function FlowAnimationPopup({ fileId, onClose }: Props) {
 
 
 // ============================================================
-// SVG 캔버스 - lifeline + 사람 + trail
+// SVG 캔버스 - lifeline + 사람 + trail + 카메라 워크
+//   v3.26.2_hotfix_039:
+//   - viewBox 를 동적으로 움직여 줌/팬 카메라 구현.
+//   - cameraMode 'follow' = 현재 사람 위치 중심 + 확대,
+//                  'fit'  = 전체를 한 화면에.
+//   - viewBox 는 requestAnimationFrame 으로 ease 보간 → 부드러움.
+//   - 우상단 미니맵으로 전체 흐름 + 현재 카메라 영역 표시.
 // ============================================================
 function FlowSvg({
-  flowData, currentStep, lifelineX, canvasWidth, actorX,
+  flowData, currentStep, lifelineX, canvasWidth, actorX, cameraMode, onMinimapJump,
 }: {
   flowData: FlowData;
   currentStep: number;
   lifelineX: Map<string, number>;
   canvasWidth: number;
   actorX: number;
+  cameraMode: "follow" | "fit";
+  onMinimapJump: (mode: "follow" | "fit") => void;
 }) {
-  const height = ACTOR_Y + 200;
+  const sceneHeight = ACTOR_Y + 200;
   const step = flowData.steps[currentStep];
 
+  // 컨테이너 크기 (뷰포트 종횡비 계산용)
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [wrap, setWrap] = useState({ w: 900, h: 460 });
+  useEffect(() => {
+    if (!wrapRef.current) return;
+    const ro = new ResizeObserver(entries => {
+      for (const e of entries) {
+        const { width, height } = e.contentRect;
+        if (width > 0 && height > 0) setWrap({ w: width, h: height });
+      }
+    });
+    ro.observe(wrapRef.current);
+    return () => ro.disconnect();
+  }, []);
+
+  // ── 목표 viewBox 계산 ──
+  //   follow: 현재 사람을 가운데 두고 확대 (lifeline 3~4개 폭).
+  //   fit:    전체 장면을 컨테이너 종횡비에 맞춰.
+  const aspect = wrap.w / Math.max(1, wrap.h);
+  const target = useMemo(() => {
+    if (cameraMode === "follow") {
+      // 확대: 화면에 lifeline 약 3.4개 폭이 보이도록
+      const vw = Math.min(canvasWidth, (LIFELINE_WIDTH + LIFELINE_GAP) * 3.4);
+      const vh = vw / aspect;
+      let x = actorX - vw / 2;
+      // 좌우 경계 클램프
+      x = Math.max(0, Math.min(x, canvasWidth - vw));
+      // 세로: 사람(ACTOR_Y) 이 살짝 아래쪽에 오도록
+      let y = ACTOR_Y - vh * 0.62;
+      y = Math.max(0, Math.min(y, Math.max(0, sceneHeight - vh)));
+      return { x, y, w: vw, h: vh };
+    }
+    // fit: 전체
+    let vw = canvasWidth;
+    let vh = vw / aspect;
+    if (vh < sceneHeight) { vh = sceneHeight; vw = vh * aspect; }
+    const x = (canvasWidth - vw) / 2;
+    const y = (sceneHeight - vh) / 2;
+    return { x, y, w: vw, h: vh };
+  }, [cameraMode, actorX, canvasWidth, sceneHeight, aspect]);
+
+  // ── viewBox 보간 (ease-out) ──
+  const [cam, setCam] = useState(target);
+  const camRef = useRef(cam);
+  const rafRef = useRef<number | null>(null);
+  useEffect(() => {
+    const from = { ...camRef.current };
+    const to = target;
+    const t0 = performance.now();
+    const DUR = 620;
+    const ease = (t: number) => 1 - Math.pow(1 - t, 3);  // cubic ease-out
+    function tick(now: number) {
+      const p = Math.min(1, (now - t0) / DUR);
+      const e = ease(p);
+      const c = {
+        x: from.x + (to.x - from.x) * e,
+        y: from.y + (to.y - from.y) * e,
+        w: from.w + (to.w - from.w) * e,
+        h: from.h + (to.h - from.h) * e,
+      };
+      camRef.current = c;
+      setCam(c);
+      if (p < 1) rafRef.current = requestAnimationFrame(tick);
+    }
+    rafRef.current = requestAnimationFrame(tick);
+    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); };
+  }, [target]);
+
+  const viewBox = `${cam.x} ${cam.y} ${cam.w} ${cam.h}`;
+
   return (
-    <svg
-      width={canvasWidth}
-      height={height}
-      viewBox={`0 0 ${canvasWidth} ${height}`}
-      xmlns="http://www.w3.org/2000/svg"
-    >
-      <defs>
-        <marker id="flow-trail-arrow" viewBox="0 0 10 10" refX="8" refY="5"
-          markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" strokeWidth="1.5" strokeLinecap="round"/>
-        </marker>
-      </defs>
+    <div ref={wrapRef} className="w-full h-full relative">
+      <svg
+        width="100%"
+        height="100%"
+        viewBox={viewBox}
+        preserveAspectRatio="xMidYMid meet"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker id="flow-trail-arrow" viewBox="0 0 10 10" refX="8" refY="5"
+            markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" strokeWidth="1.5" strokeLinecap="round"/>
+          </marker>
+          <filter id="flow-actor-glow" x="-80%" y="-80%" width="260%" height="260%">
+            <feGaussianBlur stdDeviation="5" result="b"/>
+            <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+        </defs>
 
-      <rect x="0" y="0" width={canvasWidth} height={height} fill="white"/>
+        <rect x="0" y="0" width={canvasWidth} height={sceneHeight} fill="white"/>
 
-      {/* Trail - 현재까지의 모든 step 의 경로 (시안 1번 그대로 - 곡선 + 번호 + tier 색상) */}
-      <g>
-        {flowData.steps.slice(0, currentStep + 1).map((s, i) => {
-          if (i === 0) return null;  // 첫 step 은 trail 없음 (출발점)
-          const fromX = lifelineX.get(s.from_lifeline);
-          const toX = lifelineX.get(s.to_lifeline);
-          if (fromX == null || toX == null) return null;
+        {/* Trail - 현재까지의 모든 step 경로 */}
+        <g>
+          {flowData.steps.slice(0, currentStep + 1).map((s, i) => {
+            if (i === 0) return null;
+            const fromX = lifelineX.get(s.from_lifeline);
+            const toX = lifelineX.get(s.to_lifeline);
+            if (fromX == null || toX == null) return null;
+            const isReturn = s.direction === "return";
+            const isCurrent = i === currentStep;
+            const opacity = isCurrent ? 0.95 : (isReturn ? 0.32 : 0.4);
+            const dasharray = isReturn ? "4 3" : undefined;
+            const yOffset = i * TRAIL_Y_OFFSET;
+            const baseY = TRAIL_Y_BASE + yOffset;
+            const midX = (fromX + toX) / 2;
+            const midY = baseY - 8;
+            return (
+              <g key={`trail-${i}`}>
+                <path
+                  d={`M ${fromX} ${ACTOR_Y} Q ${midX} ${midY} ${toX} ${ACTOR_Y}`}
+                  fill="none"
+                  stroke={s.trail_color}
+                  strokeWidth={isCurrent ? 3.5 : 2}
+                  strokeLinecap="round"
+                  opacity={opacity}
+                  strokeDasharray={dasharray}
+                  markerEnd="url(#flow-trail-arrow)"
+                />
+                <circle cx={midX} cy={midY} r={isCurrent ? 11 : 9}
+                  fill={s.trail_color} opacity={isCurrent ? 1 : 0.9}/>
+                <text x={midX} y={midY + 3} fontSize={isCurrent ? 11 : 10} fontWeight="bold"
+                  fill="white" textAnchor="middle">{s.step}</text>
+              </g>
+            );
+          })}
+        </g>
 
-          const isReturn = s.direction === "return";
-          const opacity = isReturn ? 0.35 : 0.4;
-          const dasharray = isReturn ? "4 3" : undefined;
-          const yOffset = i * TRAIL_Y_OFFSET;
-          const baseY = TRAIL_Y_BASE + yOffset;
-          const midX = (fromX + toX) / 2;
-          const midY = baseY - 8;  // 살짝 위로 휘어짐
-
+        {/* Lifeline 박스 */}
+        {flowData.lifelines.map(l => {
+          const x = lifelineX.get(l.id);
+          if (x == null) return null;
+          const boxX = x - LIFELINE_WIDTH / 2;
+          const isActive = step && (step.from_lifeline === l.id || step.to_lifeline === l.id);
+          const isCurrent = step && step.to_lifeline === l.id;
+          const isVisited = currentStep > 0 && flowData.steps.slice(0, currentStep + 1).some(
+            s => s.from_lifeline === l.id || s.to_lifeline === l.id
+          );
           return (
-            <g key={`trail-${i}`}>
-              <path
-                d={`M ${fromX} ${ACTOR_Y} Q ${midX} ${midY} ${toX} ${ACTOR_Y}`}
-                fill="none"
-                stroke={s.trail_color}
-                strokeWidth={2}
-                strokeLinecap="round"
-                opacity={opacity}
-                strokeDasharray={dasharray}
-                markerEnd="url(#flow-trail-arrow)"
+            <g key={l.id}>
+              {isCurrent && (
+                <rect x={boxX - 4} y={CANVAS_PAD_TOP - 4}
+                  width={LIFELINE_WIDTH + 8} height={HEADER_HEIGHT + 8} rx={9}
+                  fill="none" stroke={l.color_hex} strokeWidth={3} opacity={0.55}/>
+              )}
+              <rect
+                x={boxX} y={CANVAS_PAD_TOP}
+                width={LIFELINE_WIDTH} height={HEADER_HEIGHT} rx={6}
+                fill={l.color_hex}
+                opacity={isCurrent ? 1.0 : (isActive ? 0.95 : (isVisited ? 0.7 : 0.55))}
               />
-              {/* 단계 번호 동그라미 */}
-              <circle cx={midX} cy={midY} r={9} fill={s.trail_color} opacity={0.9}/>
-              <text x={midX} y={midY + 3} fontSize={10} fontWeight="bold"
-                fill="white" textAnchor="middle">{s.step}</text>
+              <text x={x} y={CANVAS_PAD_TOP + 18} fontSize={8}
+                fill="white" textAnchor="middle" opacity={0.85}>{l.label}</text>
+              <text x={x} y={CANVAS_PAD_TOP + 35} fontSize={11} fontWeight="bold"
+                fill="white" textAnchor="middle">
+                {l.name.length > 15 ? l.name.slice(0, 14) + "…" : l.name}
+              </text>
+              {l.ko_name && (
+                <text x={x} y={CANVAS_PAD_TOP + 51} fontSize={9}
+                  fill="white" textAnchor="middle" opacity={0.95} fontWeight="500">
+                  {l.ko_name.length > 17 ? l.ko_name.slice(0, 16) + "…" : l.ko_name}
+                </text>
+              )}
+              <line x1={x} y1={CANVAS_PAD_TOP + HEADER_HEIGHT + 4} x2={x} y2={sceneHeight - 10}
+                stroke="rgb(180 180 180)" strokeWidth={1} strokeDasharray="3 3"/>
             </g>
           );
         })}
-      </g>
 
-      {/* Lifeline 박스 - 한글 매핑 표시 */}
-      {flowData.lifelines.map(l => {
-        const x = lifelineX.get(l.id);
-        if (x == null) return null;
-        const boxX = x - LIFELINE_WIDTH / 2;
-        const isActive = step && (step.from_lifeline === l.id || step.to_lifeline === l.id);
-        const isCurrent = step && step.to_lifeline === l.id;
-        const isVisited = currentStep > 0 && flowData.steps.slice(0, currentStep + 1).some(
-          s => s.from_lifeline === l.id || s.to_lifeline === l.id
-        );
-
-        return (
-          <g key={l.id}>
-            <rect
-              x={boxX}
-              y={CANVAS_PAD_TOP}
-              width={LIFELINE_WIDTH}
-              height={HEADER_HEIGHT}
-              rx={6}
-              fill={l.color_hex}
-              opacity={isCurrent ? 1.0 : (isActive ? 0.95 : (isVisited ? 0.7 : 0.55))}
-              stroke={isCurrent ? l.color_hex : "transparent"}
-              strokeWidth={isCurrent ? 2 : 0}
-            />
-            <text x={x} y={CANVAS_PAD_TOP + 18} fontSize={8}
-              fill="white" textAnchor="middle" opacity={0.85}>
-              {l.label}
-            </text>
-            <text x={x} y={CANVAS_PAD_TOP + 35} fontSize={11} fontWeight="bold"
-              fill="white" textAnchor="middle">
-              {l.name.length > 15 ? l.name.slice(0, 14) + "…" : l.name}
-            </text>
-            {l.ko_name && (
-              <text x={x} y={CANVAS_PAD_TOP + 51} fontSize={9}
-                fill="white" textAnchor="middle" opacity={0.95} fontWeight="500">
-                {l.ko_name.length > 17 ? l.ko_name.slice(0, 16) + "…" : l.ko_name}
-              </text>
-            )}
-            {/* 점선 */}
-            <line x1={x} y1={CANVAS_PAD_TOP + HEADER_HEIGHT + 4} x2={x} y2={height - 10}
-              stroke="rgb(180 180 180)" strokeWidth={1} strokeDasharray="3 3"/>
+        {/* 사람 (거래자) */}
+        <g transform={`translate(${actorX}, ${ACTOR_Y})`}>
+          <circle r={22} fill="none" stroke="#EF9F27" strokeWidth={2} opacity={0.5}>
+            <animate attributeName="r" from="16" to="30" dur="1.2s" repeatCount="indefinite"/>
+            <animate attributeName="opacity" from="0.6" to="0" dur="1.2s" repeatCount="indefinite"/>
+          </circle>
+          <g filter="url(#flow-actor-glow)">
+            <circle r={14} fill="#EF9F27"/>
+            <circle cx={0} cy={-4} r={4} fill="white"/>
+            <path d="M -4 0 Q 0 -2 4 0 L 4 8 Q 0 12 -4 8 Z" fill="white"/>
           </g>
-        );
-      })}
+        </g>
+      </svg>
 
-      {/* 사람 (거래자) - 현재 step 의 도착 lifeline 위치 */}
-      <g style={{ transition: "transform 0.7s cubic-bezier(0.4, 0, 0.2, 1)" }}
-        transform={`translate(${actorX}, ${ACTOR_Y})`}>
-        {/* 펄스 링 (현재 위치 강조) */}
-        <circle r={22} fill="none" stroke="#EF9F27" strokeWidth={2} opacity={0.5}>
-          <animate attributeName="r" from="16" to="30" dur="1.2s" repeatCount="indefinite"/>
-          <animate attributeName="opacity" from="0.6" to="0" dur="1.2s" repeatCount="indefinite"/>
-        </circle>
-        {/* 사람 아이콘 */}
-        <circle r={14} fill="#EF9F27"/>
-        <circle cx={0} cy={-4} r={4} fill="white"/>
-        <path d="M -4 0 Q 0 -2 4 0 L 4 8 Q 0 12 -4 8 Z" fill="white"/>
-      </g>
-    </svg>
+      {/* ── 미니맵 (우상단) ── */}
+      <FlowMinimap
+        flowData={flowData}
+        lifelineX={lifelineX}
+        canvasWidth={canvasWidth}
+        sceneHeight={sceneHeight}
+        currentStep={currentStep}
+        actorX={actorX}
+        cam={cam}
+        cameraMode={cameraMode}
+        onJump={onMinimapJump}
+      />
+    </div>
+  );
+}
+
+
+// 미니맵 - 전체 흐름 축소판 + 현재 카메라 영역
+function FlowMinimap({
+  flowData, lifelineX, canvasWidth, sceneHeight, currentStep, actorX, cam, cameraMode, onJump,
+}: {
+  flowData: FlowData;
+  lifelineX: Map<string, number>;
+  canvasWidth: number;
+  sceneHeight: number;
+  currentStep: number;
+  actorX: number;
+  cam: { x: number; y: number; w: number; h: number };
+  cameraMode: "follow" | "fit";
+  onJump: (mode: "follow" | "fit") => void;
+}) {
+  const MM_W = 196;
+  const scale = MM_W / canvasWidth;
+  const MM_H = sceneHeight * scale;
+  return (
+    <div
+      className="absolute top-2 right-2 rounded border border-border/60 shadow-lg overflow-hidden"
+      style={{ width: MM_W, background: "rgba(255,255,255,0.95)" }}
+      title="미니맵 — 클릭하면 전체보기 / 따라가기 전환">
+      <div className="px-2 py-0.5 text-[9px] font-bold text-muted bg-surface2/60 flex items-center justify-between">
+        <span>전체 흐름</span>
+        <span className="tabular-nums">{currentStep + 1}/{flowData.steps.length}</span>
+      </div>
+      <svg
+        width={MM_W} height={MM_H}
+        viewBox={`0 0 ${canvasWidth} ${sceneHeight}`}
+        onClick={() => onJump(cameraMode === "follow" ? "fit" : "follow")}
+        style={{ cursor: "pointer", display: "block" }}
+      >
+        <rect x="0" y="0" width={canvasWidth} height={sceneHeight} fill="white"/>
+        {/* lifeline 점 */}
+        {flowData.lifelines.map(l => {
+          const x = lifelineX.get(l.id);
+          if (x == null) return null;
+          return <rect key={l.id} x={x - LIFELINE_WIDTH / 2} y={CANVAS_PAD_TOP}
+            width={LIFELINE_WIDTH} height={HEADER_HEIGHT} rx={6} fill={l.color_hex} opacity={0.6}/>;
+        })}
+        {/* 지나온 trail */}
+        {flowData.steps.slice(0, currentStep + 1).map((s, i) => {
+          if (i === 0) return null;
+          const fromX = lifelineX.get(s.from_lifeline);
+          const toX = lifelineX.get(s.to_lifeline);
+          if (fromX == null || toX == null) return null;
+          return <line key={i} x1={fromX} y1={ACTOR_Y} x2={toX} y2={ACTOR_Y}
+            stroke={s.trail_color} strokeWidth={6} opacity={0.5} strokeLinecap="round"/>;
+        })}
+        {/* 현재 사람 위치 */}
+        <circle cx={actorX} cy={ACTOR_Y} r={20} fill="#EF9F27"/>
+        {/* 현재 카메라 영역 */}
+        <rect x={cam.x} y={cam.y} width={cam.w} height={cam.h}
+          fill="rgba(79,70,229,0.12)" stroke="rgb(79 70 229)" strokeWidth={6}/>
+      </svg>
+    </div>
   );
 }

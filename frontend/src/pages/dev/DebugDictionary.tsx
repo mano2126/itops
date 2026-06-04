@@ -15,6 +15,7 @@ import {
 import api from "../../api/client";
 import { useApp } from "../../store";
 import { useFileDrop } from "../../hooks/useFileDrop";
+import UploadHistoryPanel from "../../components/UploadHistoryPanel";  // v3.26.0_hotfix_027
 
 const CATEGORIES = [
   { key: "TERM",   label: "용어",   desc: "영문 약어 → 한글 (rspCd → 응답코드)", color: "rgb(13 148 136)" },
@@ -285,6 +286,9 @@ function ImportPanel({ category, onDone, isAdmin }: { category: string; onDone: 
             </div>
           </div>
         </div>
+
+        {/* v3.26.0_hotfix_027 - 최근 업로드 파일 목록 (받아서 수정 후 재업로드) */}
+        <UploadHistoryPanel kind="debug_dict" refreshKey={result ? JSON.stringify(result) : "init"} />
       </div>
     </div>
   );

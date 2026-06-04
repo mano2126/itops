@@ -11,19 +11,72 @@ v3.21 - 데이터 모델 메타 (컬럼 단위) API.
 - POST /api/data-models/import      엑셀 일괄 import (TRUNCATE+INSERT)
 """
 import os
+import shutil
 import tempfile
+from datetime import datetime
 from typing import Optional, List
 from fastapi import APIRouter, Depends, Query, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from sqlalchemy import or_, func, distinct
 from sqlalchemy.orm import Session
 
 from core.database import get_db
 from core.auth import get_current_user
-from models import DataModelMeta, User
+from models import DataModelMeta, User, UploadHistory
 from importers.data_model_importer import import_data_model_meta, import_legacy_table_meta
 
 
 router = APIRouter(prefix="/api/data-models", tags=["data-models"])
+
+
+# ---------------------------------------------------------------
+# v3.26.0_hotfix_026 - 업로드 원본 보관 + 이력
+#   본부장님 본질: "받아서 수정해 재업로드" 를 위해 업로드 원본을
+#   서버에 보관하고, 최근 목록 + 다운로드를 제공한다.
+# ---------------------------------------------------------------
+# 원본 보관 루트 - backend/data/uploads/{kind}/
+_UPLOAD_ROOT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data", "uploads",
+)
+
+
+def _store_upload_original(kind: str, original_filename: str, content: bytes) -> str:
+    """업로드 원본 바이트를 디스크에 저장하고 저장 경로를 반환.
+
+    경로: backend/data/uploads/{kind}/{YYYYMMDD_HHMMSS_microsec}_{원본명}
+    """
+    sub = os.path.join(_UPLOAD_ROOT, kind)
+    os.makedirs(sub, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    safe_name = os.path.basename(original_filename).replace("\\", "_").replace("/", "_")
+    stored = os.path.join(sub, f"{ts}_{safe_name}")
+    with open(stored, "wb") as f:
+        f.write(content)
+    return stored
+
+
+def _record_upload_history(
+    db: Session, kind: str, category: Optional[str],
+    original_filename: str, stored_path: str, file_size: int,
+    uploaded_by: str, row_count: Optional[int], status: str,
+    note: Optional[str],
+) -> None:
+    """UploadHistory 에 1건 기록."""
+    hist = UploadHistory(
+        kind=kind,
+        category=category,
+        original_filename=original_filename,
+        stored_path=stored_path,
+        file_size=file_size,
+        uploaded_by=uploaded_by,
+        row_count=row_count,
+        status=status,
+        note=note,
+    )
+    db.add(hist)
+    db.commit()
+
 
 
 # ---------------------------------------------------------------
@@ -283,21 +336,6 @@ def lookup_by_table(
 
 
 # ---------------------------------------------------------------
-# 상세 (컬럼 단위 row)
-# ---------------------------------------------------------------
-@router.get("/{id}")
-def get_data_model(
-    id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    obj = db.query(DataModelMeta).filter(DataModelMeta.id == id).first()
-    if not obj:
-        raise HTTPException(status_code=404, detail="not found")
-    return _serialize_full(obj)
-
-
-# ---------------------------------------------------------------
 # 엑셀 import (TRUNCATE + INSERT)
 # ---------------------------------------------------------------
 @router.post("/import")
@@ -312,17 +350,36 @@ async def import_excel(
     if not file.filename.endswith((".xlsx", ".xlsm", ".xls")):
         raise HTTPException(status_code=400, detail="엑셀 파일(.xlsx) 만 지원")
 
-    # 임시 파일 저장
+    content = await file.read()
+
+    # v3.26.0_hotfix_026 - 원본 보관 (재다운로드용)
+    stored_path = _store_upload_original("data_model", file.filename, content)
+
+    # 임시 파일로 파싱
     with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
-        content = await file.read()
         tmp.write(content)
         tmp_path = tmp.name
 
     try:
         result = import_data_model_meta(tmp_path, db, user_id=current_user.user_id)
+    except Exception as e:
+        _record_upload_history(
+            db, "data_model", None, file.filename, stored_path,
+            len(content), current_user.user_id, None, "failed", str(e)[:500],
+        )
+        raise
     finally:
         try: os.unlink(tmp_path)
         except: pass
+
+    # v3.26.0_hotfix_026 - 이력 기록
+    _row = result.get("inserted") or result.get("added") or result.get("total")
+    _record_upload_history(
+        db, "data_model", None, file.filename, stored_path,
+        len(content), current_user.user_id,
+        _row if isinstance(_row, int) else None, "success",
+        f"import 결과: {result}"[:500],
+    )
 
     return result
 
@@ -351,18 +408,99 @@ async def import_legacy_excel(
     if not file.filename.endswith((".xlsx", ".xlsm", ".xls")):
         raise HTTPException(status_code=400, detail="엑셀 파일(.xlsx) 만 지원")
     
+    content = await file.read()
+
+    # v3.26.0_hotfix_026 - 원본 보관 (재다운로드용)
+    stored_path = _store_upload_original("data_model_legacy", file.filename, content)
+
     with tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx") as tmp:
-        content = await file.read()
         tmp.write(content)
         tmp_path = tmp.name
     
     try:
         result = import_legacy_table_meta(tmp_path, db, user_id=current_user.user_id)
+    except Exception as e:
+        _record_upload_history(
+            db, "data_model_legacy", None, file.filename, stored_path,
+            len(content), current_user.user_id, None, "failed", str(e)[:500],
+        )
+        raise
     finally:
         try: os.unlink(tmp_path)
         except: pass
     
+    # v3.26.0_hotfix_026 - 이력 기록
+    _row = result.get("updated") or result.get("inserted") or result.get("total")
+    _record_upload_history(
+        db, "data_model_legacy", None, file.filename, stored_path,
+        len(content), current_user.user_id,
+        _row if isinstance(_row, int) else None, "success",
+        f"import 결과: {result}"[:500],
+    )
+    
     return result
+
+
+# ---------------------------------------------------------------
+# v3.26.0_hotfix_026 - 업로드 이력 목록 + 원본 다운로드
+# ---------------------------------------------------------------
+@router.get("/upload-history")
+def list_upload_history(
+    kind: str = Query("data_model", description="data_model / data_model_legacy"),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """최근 업로드 이력 목록. 화면의 '최근 업로드 파일' 섹션용."""
+    rows = (
+        db.query(UploadHistory)
+        .filter(UploadHistory.kind == kind)
+        .order_by(UploadHistory.uploaded_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return {"kind": kind, "items": [r.to_dict() for r in rows]}
+
+
+@router.get("/upload-history/{hist_id}/download")
+def download_upload_original(
+    hist_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """업로드 원본 파일 다운로드. 받아서 수정 후 재업로드하는 용도."""
+    hist = db.query(UploadHistory).filter(UploadHistory.id == hist_id).first()
+    if not hist:
+        raise HTTPException(404, "업로드 이력을 찾을 수 없습니다.")
+    if not hist.stored_path or not os.path.exists(hist.stored_path):
+        raise HTTPException(
+            410, "원본 파일이 보관되어 있지 않습니다 "
+                 "(hotfix_026 적용 이전 업로드분).",
+        )
+    return FileResponse(
+        hist.stored_path,
+        filename=hist.original_filename,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+# ---------------------------------------------------------------
+# 상세 (컬럼 단위 row)
+#   v3.26.0_hotfix_028 - /{id} 는 반드시 구체 경로(/upload-history 등)
+#   보다 뒤에 정의해야 한다. FastAPI 는 정의 순서로 매칭하므로
+#   /{id} 가 앞서면 GET /upload-history 가 id="upload-history" 로
+#   잡혀 422 가 난다. (hotfix_026 라우트 순서 버그 수정)
+# ---------------------------------------------------------------
+@router.get("/{id}")
+def get_data_model(
+    id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    obj = db.query(DataModelMeta).filter(DataModelMeta.id == id).first()
+    if not obj:
+        raise HTTPException(status_code=404, detail="not found")
+    return _serialize_full(obj)
 
 
 # ---------------------------------------------------------------

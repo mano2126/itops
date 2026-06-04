@@ -48,6 +48,43 @@ const SEV_COL  = { critical:"#F87171", high:"#FB923C", medium:"#FDE047", low:"#4
 // ════════════════════════════════════════════════════════════════
 
 // 취약점 유형별 상세 가이드 데이터
+//
+// v3.26.0_hotfix_036 - cmd 는 "문자열" 또는 "문자열 배열" 둘 다 허용.
+//   배열 = 한 줄씩 (권장, 줄바꿈/백슬래시 안전).
+//   문자열 = 옛 방식 (\n 으로 줄 구분) — 점진 전환 중.
+//   cmdToLines(cmd) 가 어느 쪽이든 줄 배열로 정규화한다.
+function cmdToLines(cmd) {
+  if (Array.isArray(cmd)) return cmd;
+  if (typeof cmd !== "string") return [];
+  // 옛 문자열: 실제 개행 또는 리터럴 \n 둘 다 줄 구분으로 처리
+  return cmd.split("\\n").join("\n").split("\n");
+}
+// 복사용 — 줄 배열을 개행으로 합친 한 덩어리 텍스트
+function cmdToText(cmd) {
+  return cmdToLines(cmd).join("\n");
+}
+// v3.26.0_hotfix_036 - HTTP+IP 환경(navigator.clipboard 미지원)용 복사 폴백
+function fallbackCopy(text) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  } catch (e) { /* 복사 실패해도 앱은 계속 */ }
+}
+// v3.26.0_hotfix_036 - 가이드 팝업은 innerHTML 로 그려지므로,
+//   명령에 < > & 가 있으면 HTML 로 잘못 해석돼 깨진다. 이스케이프 필수.
+function escapeHtml(s) {
+  return String(s)
+    .split("&").join("&amp;")
+    .split("<").join("&lt;")
+    .split(">").join("&gt;");
+}
+
 const VULN_GUIDES = {
 
   // ═══ PORT-00022: SSH ═══════════════════════════════════════════
@@ -98,7 +135,7 @@ const VULN_GUIDES = {
         success:"EnableSMB1Protocol: False 이면 ✅ 비활성화 완료",
         fail:"True 이면 → STEP 1 실행 후 재부팅 필수" },
       { label:"MS17-010 패치 확인",
-        cmd:"Get-HotFix -Id KB4012212\nGet-HotFix -Id KB4012215",
+        cmd:["Get-HotFix -Id KB4012212", "Get-HotFix -Id KB4012215"],
         success:"패치 정보가 표시되면 ✅ 패치 적용됨",
         fail:"아무것도 안 나오면 → Windows Update에서 즉시 보안 업데이트 실행" },
       { label:"방화벽 차단 규칙 확인",
@@ -117,13 +154,19 @@ const VULN_GUIDES = {
         cmd:"Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force",
         note:"⚠ 관리자 PowerShell 필요. 실행 후 재부팅해야 완전히 적용됨. 재부팅 전 업무 영향 확인" },
       { no:2, title:"레지스트리 이중 비활성화 후 재부팅",
-        cmd:"Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name SMB1 -Value 0\nRestart-Computer -Force",
+        cmd:[
+          "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' -Name SMB1 -Value 0",
+          "Restart-Computer -Force"
+        ],
         note:"⚠ 관리자 PowerShell 필요. Restart-Computer 실행 시 즉시 재부팅됨 — 저장 중인 작업 먼저 닫을 것" },
       { no:3, title:"방화벽 외부 차단 (관리자 CMD에서 실행)",
         cmd:"netsh advfirewall firewall add rule name=Block_SMB_445 dir=in action=block protocol=TCP localport=445",
         note:"⚠ 관리자 CMD 필요. 재부팅 불필요, 즉시 적용" },
       { no:4, title:"적용 확인",
-        cmd:"Get-SmbServerConfiguration | Select EnableSMB1Protocol\nnetsh advfirewall firewall show rule name=Block_SMB_445",
+        cmd:[
+          "Get-SmbServerConfiguration | Select EnableSMB1Protocol",
+          "netsh advfirewall firewall show rule name=Block_SMB_445"
+        ],
         note:"EnableSMB1Protocol: False + 규칙 표시 = 완료. 재부팅 후 False 확인 필수" },
     ]
   },
@@ -552,8 +595,16 @@ function FindingDetailPanel({ finding, onResolve, resolving }) {
 
   const [copied, setCopied] = React.useState(null);
   const copy = (cmd, i) => {
-    navigator.clipboard?.writeText((cmd||"").split("\\n").join(String.fromCharCode(10)));
-    setCopied(i); setTimeout(()=>setCopied(null),1500);
+    // v3.26.0_hotfix_036 - cmd 정규화(배열/문자열) + HTTP+IP 환경 복사 폴백.
+    //   navigator.clipboard 는 HTTPS/localhost 에서만 동작하므로
+    //   사내망 HTTP(IP 접속) 에서는 execCommand 로 폴백한다.
+    const text = cmdToText(cmd);
+    const done = () => { setCopied(i); setTimeout(()=>setCopied(null),1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(()=>{ fallbackCopy(text); done(); });
+    } else {
+      fallbackCopy(text); done();
+    }
   };
 
   return (
@@ -654,7 +705,7 @@ function FindingDetailPanel({ finding, onResolve, resolving }) {
                 <pre style={{ margin:0,padding:"10px 40px 10px 12px",fontSize:13,
                   color:"#7DD3FC",lineHeight:1.7,fontFamily:"Consolas,monospace",
                   overflowX:"auto",whiteSpace:"pre-wrap",wordBreak:"break-all" }}>
-                  {(step.cmd||"").split("\n").join(String.fromCharCode(10))}
+                  {cmdToText(step.cmd)}
                 </pre>
               </div>
               {/* 노트 */}
@@ -732,7 +783,7 @@ function openRemediation(finding) {
   const sLabel = {critical:"긴급",high:"고위험",medium:"중위험",low:"저위험",info:"정보"}[finding.severity]||finding.severity;
 
   const stepsHtml = (guide.steps||[]).map((step,i) => {
-    const cmdLines = (step.cmd||"").split("\\n").join("\n").split("\n").map(l=>`<span>${l}</span>`).join("\n");
+    const cmdLines = cmdToLines(step.cmd).map(l=>`<span>${escapeHtml(l)}</span>`).join("\n");
     const isAdmin  = (step.note||"").includes("관리자 권한");
     return `
       <div class="step">
@@ -741,7 +792,7 @@ function openRemediation(finding) {
           <span>${step.title}</span>
         </div>
         <div class="cmd-block">
-          <button class="copy-btn" onclick="navigator.clipboard?.writeText(this.nextElementSibling.innerText)">📋 복사</button>
+          <button class="copy-btn" onclick="copyCmd(this)">📋 복사</button>
           <pre>${cmdLines}</pre>
         </div>
         ${step.note ? `<div class="step-note ${isAdmin?"admin":""}">${isAdmin?"🔐":"💡"} ${step.note}</div>` : ""}
@@ -753,12 +804,12 @@ function openRemediation(finding) {
     <div class="check-section">
       <div class="check-header">🔍 조치 후 결과 확인 — 이렇게 나와야 성공입니다</div>
       ${(guide.check||[]).map(c => {
-        const cmdLines = (c.cmd||"").split("\\n").join("\n").split("\n").map(l=>`<span>${l}</span>`).join("\n");
+        const cmdLines = cmdToLines(c.cmd).map(l=>`<span>${escapeHtml(l)}</span>`).join("\n");
         return `
         <div class="check-item">
           <div class="check-label">${c.label}</div>
           <div class="cmd-block">
-            <button class="copy-btn" onclick="navigator.clipboard?.writeText(this.nextElementSibling.innerText)">📋 복사</button>
+            <button class="copy-btn" onclick="copyCmd(this)">📋 복사</button>
             <pre>${cmdLines}</pre>
           </div>
           ${c.success ? `<div class="check-success">✅ 성공: ${c.success}</div>` : ""}
@@ -846,6 +897,38 @@ function openRemediation(finding) {
     ${checkHtml}
   </div>
 </div>
+<script>
+/* v3.26.0_hotfix_036 - 가이드 팝업 복사.
+   navigator.clipboard 는 HTTPS/localhost 에서만 동작하므로
+   사내망 HTTP(IP 접속) 에서는 execCommand 로 폴백한다. */
+function copyCmd(btn){
+  var pre = btn.nextElementSibling;
+  var text = pre ? pre.innerText : "";
+  function mark(){
+    var old = btn.innerHTML;
+    btn.innerHTML = "\u2713 \ubcf5\uc0ac\ub428";
+    setTimeout(function(){ btn.innerHTML = old; }, 1500);
+  }
+  function fallback(){
+    try{
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }catch(e){}
+    mark();
+  }
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(mark).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+</script>
 </body></html>`;
 
   const w = window.open("","_blank","width=1100,height=780,resizable=yes,scrollbars=yes");
@@ -3747,13 +3830,17 @@ export function PageUpload({ onNav }) {
             {guideStep===4 && (
               <div style={{ position:"absolute", top:"-36px", left:0,
                 display:"flex", alignItems:"center", gap:7 }}>
-                <span style={{ fontSize:11, fontWeight:500, color:"#DC2626",
-                  animation:"guideText 1.5s ease-in-out infinite" }}>등록 버튼을 클릭하세요</span>
+                {/* v3.26.0_hotfix_035 - 화살표를 글자 앞(왼쪽)으로.
+                    이전엔 글자 뒤(오른쪽)에 있어 화살표가 [초기화]
+                    버튼 쪽을 가리켜 오클릭을 유발했다. 이제 left:0 의
+                    화살표가 [✚ 자산 등록] 버튼 바로 위를 가리킨다. */}
                 <span style={{ display:"inline-flex", alignItems:"center", justifyContent:"center",
                   width:26, height:26, borderRadius:"50%",
                   background:"#DC2626", color:"#fff",
                   fontSize:14, fontWeight:700, lineHeight:1,
                   animation:"guideRingDown 1.2s ease-out infinite", flexShrink:0 }}>↓</span>
+                <span style={{ fontSize:11, fontWeight:500, color:"#DC2626",
+                  animation:"guideText 1.5s ease-in-out infinite" }}>등록 버튼을 클릭하세요</span>
               </div>
             )}
             <button onClick={onSave} disabled={saving}
@@ -4296,300 +4383,7 @@ function UserListTable({ users, depts, saveUsers, ROLE_LABELS, ROLE_COLORS, iSty
     </div>
   );
 }
-// ── 시스템 설정 인라인 컴포넌트 ─────────────────────────────────
-function SystemSettings({ API_BASE }) {
-  const [open,      setOpen]      = useState(null); // 현재 열린 항목 id
-  const [scanCfg,   setScanCfg]   = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ssk_scan_cfg")||"{}"); } catch { return {}; }
-  });
-  const [alertCfg,  setAlertCfg]  = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ssk_alert_cfg")||"{}"); } catch { return {}; }
-  });
-  const [dbStats,   setDbStats]   = useState(null);
-  const [dbFile,    setDbFile]    = useState(null);
-  const [visitors,  setVisitors]  = useState(null);
-  const [orgs,      setOrgs]      = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ssk_orgs")||"null"); } catch { return null; }
-  });
-  const [checklist, setChecklist] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ssk_checklist")||"null"); } catch { return null; }
-  });
-  const [saved,     setSaved]     = useState({});
-
-  const showSaved = (id) => {
-    setSaved(p=>({...p,[id]:true}));
-    setTimeout(()=>setSaved(p=>({...p,[id]:false})),2000);
-  };
-
-  const loadDb = async () => {
-    try {
-      const [s,f] = await Promise.all([
-        fetch(`${API_BASE}/api/admin/db/stats`).then(r=>r.json()),
-        fetch(`${API_BASE}/api/admin/db/fileinfo`).then(r=>r.json()),
-      ]);
-      setDbStats(s); setDbFile(f);
-    } catch {}
-  };
-
-  const loadVisitors = async () => {
-    try {
-      const v = await fetch(`${API_BASE}/api/admin/visitors`).then(r=>r.json());
-      setVisitors(v);
-    } catch {}
-  };
-
-  const toggle = (id) => {
-    const next = open===id ? null : id;
-    setOpen(next);
-    if (next==="db")       loadDb();
-    if (next==="visitors") loadVisitors();
-  };
-
-  // 입력 스타일
-  const IS = { width:"100%",padding:"8px 11px",borderRadius:6,border:"1px solid var(--bdr)",
-    background:"var(--bg-input)",color:"var(--txt)",fontSize:13,outline:"none" };
-  const LB = { fontSize:13,fontWeight:600,color:"var(--txt3)",textTransform:"uppercase",
-    letterSpacing:".05em",display:"block",marginBottom:4 };
-
-  const ITEMS = [
-    { id:"scan",      icon:"🔍", title:"점검 엔진",      badge:null,        desc:"타임아웃 · nmap · AI 분석" },
-    { id:"alerts",    icon:"🔔", title:"알람 설정",       badge:"미설정",    desc:"이메일 · Slack · 알람 규칙" },
-    { id:"orgs",      icon:"🌐", title:"정보보호 기관",   badge:null,        desc:"KrCERT · KISA · CISA · NVD" },
-    { id:"checklist", icon:"📋", title:"일일 점검 항목",  badge:null,        desc:"매일/매주/매월/분기별 점검" },
-    { id:"db",        icon:"🗄",  title:"데이터베이스",    badge:"LIVE",      desc:"파일 현황 · 테이블 통계" },
-    { id:"visitors",  icon:"👥", title:"접속자 현황",     badge:"LIVE",      desc:"실시간 접속 · API 로그" },
-  ];
-
-  const BADGE_COLOR = { "LIVE":"rgba(22,163,74,.15)", "미설정":"rgba(234,179,8,.15)" };
-  const BADGE_TEXT  = { "LIVE":"#4ADE80", "미설정":"#FBBF24" };
-
-  return (
-    <div style={{ background:"var(--bg-card)",border:"1px solid var(--bdr)",borderRadius:10,overflow:"hidden" }}>
-      {ITEMS.map((item,i) => {
-        const isOpen = open === item.id;
-        return (
-          <div key={item.id} style={{ borderBottom: i<ITEMS.length-1?"1px solid var(--bdr)":"none" }}>
-            {/* ── 헤더 행 ── */}
-            <div onClick={()=>toggle(item.id)}
-              style={{ display:"flex",alignItems:"center",gap:12,padding:"11px 16px",cursor:"pointer",
-                background:isOpen?"var(--bg-active)":"transparent",transition:"background .12s",
-                borderLeft:`3px solid ${isOpen?"var(--accent)":"transparent"}` }}>
-              <span style={{ fontSize:16,flexShrink:0 }}>{item.icon}</span>
-              <span style={{ fontSize:13,fontWeight:isOpen?700:500,color:isOpen?"var(--accent-text)":"var(--txt)",flex:1 }}>
-                {item.title}
-              </span>
-              <span style={{ fontSize:13,color:"var(--txt3)" }}>{item.desc}</span>
-              {item.badge && (
-                <span style={{ fontSize:13,padding:"1px 6px",borderRadius:8,fontWeight:700,
-                  background:BADGE_COLOR[item.badge]||"var(--bg-card2)",
-                  color:BADGE_TEXT[item.badge]||"var(--txt3)" }}>
-                  {item.badge}
-                </span>
-              )}
-              {saved[item.id] && <span style={{ fontSize:13,color:"#4ADE80",fontWeight:700 }}>✓ 저장됨</span>}
-              <span style={{ fontSize:13,color:"var(--txt3)",transition:"transform .2s",
-                transform:isOpen?"rotate(180deg)":"rotate(0)",display:"inline-block" }}>▾</span>
-            </div>
-
-            {/* ── 인라인 패널 ── */}
-            {isOpen && (
-              <div style={{ padding:"16px 20px",background:"var(--bg-card2)",borderTop:"1px solid var(--bdr)" }}>
-
-                {/* 점검 엔진 */}
-                {item.id==="scan" && (
-                  <div>
-                    <div style={{ display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:12 }}>
-                      {[
-                        {k:"timeout",    l:"타임아웃 (초)",     ph:"10",  type:"number"},
-                        {k:"concurrent", l:"동시 점검 수",      ph:"5",   type:"number"},
-                        {k:"nmap",       l:"nmap 경로",         ph:"/usr/bin/nmap", type:"text"},
-                        {k:"sslWarnDays",l:"SSL 경고 일수",     ph:"30",  type:"number"},
-                        {k:"repeatThreshold",l:"반복 임계값",   ph:"3",   type:"number"},
-                        {k:"reportDir",  l:"리포트 저장 경로",  ph:"./reports", type:"text"},
-                      ].map(f=>(
-                        <div key={f.k}>
-                          <label style={LB}>{f.l}</label>
-                          <input type={f.type} value={scanCfg[f.k]||""} placeholder={f.ph}
-                            onChange={e=>setScanCfg(p=>({...p,[f.k]:e.target.value}))}
-                            style={IS}/>
-                        </div>
-                      ))}
-                    </div>
-                    <div style={{ display:"flex",alignItems:"center",gap:8,marginBottom:12 }}>
-                      <input type="checkbox" id="ai_chk" checked={!!scanCfg.aiEnabled}
-                        onChange={e=>setScanCfg(p=>({...p,aiEnabled:e.target.checked}))}/>
-                      <label htmlFor="ai_chk" style={{ fontSize:13,color:"var(--txt)",cursor:"pointer" }}>AI 취약점 분석 활성화</label>
-                    </div>
-                    <button onClick={()=>{ localStorage.setItem("ssk_scan_cfg",JSON.stringify(scanCfg)); showSaved("scan"); }}
-                      style={{ padding:"7px 20px",borderRadius:6,border:"1px solid var(--accent)",background:"var(--bg-active)",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:"pointer" }}>
-                      저장
-                    </button>
-                  </div>
-                )}
-
-                {/* 알람 설정 */}
-                {item.id==="alerts" && (
-                  <div>
-                    <div style={{ fontSize:13,color:"var(--txt3)",marginBottom:10,lineHeight:1.7 }}>
-                      상세 알람 규칙(7종) 및 채널 설정은 <strong style={{ color:"var(--txt2)" }}>설정 → 알람 설정</strong>에서 관리합니다.
-                    </div>
-                    <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12 }}>
-                      {[
-                        {k:"email_smtp",   l:"SMTP 서버",      ph:"smtp.gmail.com"},
-                        {k:"email_port",   l:"포트",           ph:"587"},
-                        {k:"email_from",   l:"발신 주소",      ph:"security@company.com"},
-                        {k:"email_to",     l:"수신 주소",      ph:"ciso@company.com"},
-                        {k:"slack_webhook",l:"Slack Webhook", ph:"https://hooks.slack.com/..."},
-                        {k:"teams_webhook",l:"Teams Webhook", ph:"https://outlook.office.com/..."},
-                      ].map(f=>(
-                        <div key={f.k}>
-                          <label style={LB}>{f.l}</label>
-                          <input value={alertCfg[f.k]||""} placeholder={f.ph}
-                            onChange={e=>setAlertCfg(p=>({...p,[f.k]:e.target.value}))}
-                            style={IS}/>
-                        </div>
-                      ))}
-                    </div>
-                    <button onClick={()=>{ localStorage.setItem("ssk_alert_cfg",JSON.stringify(alertCfg)); showSaved("alerts"); }}
-                      style={{ padding:"7px 20px",borderRadius:6,border:"1px solid var(--accent)",background:"var(--bg-active)",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:"pointer" }}>
-                      저장
-                    </button>
-                  </div>
-                )}
-
-                {/* 정보보호 기관 */}
-                {item.id==="orgs" && (
-                  <div>
-                    <div style={{ fontSize:13,color:"var(--txt3)",marginBottom:10 }}>
-                      등록된 정보보호 기관 목록입니다. 상세 편집은 <strong style={{ color:"var(--txt2)" }}>설정 → 참조 기관</strong>에서 합니다.
-                    </div>
-                    {(orgs||[{name:"KrCERT/CC",country:"🇰🇷",type:"취약점"},{name:"KISA 보호나라",country:"🇰🇷",type:"정책"},
-                      {name:"금융보안원",country:"🇰🇷",type:"금융"},{name:"CISA KEV",country:"🇺🇸",type:"KEV"},
-                      {name:"NVD (NIST)",country:"🇺🇸",type:"CVE DB"},{name:"MITRE ATT&CK",country:"🇺🇸",type:"프레임워크"},
-                    ]).map((org,i)=>(
-                      <div key={i} style={{ display:"flex",alignItems:"center",gap:10,padding:"9px 12px",borderRadius:6,
-                        background:i%2===0?"transparent":"var(--bg-card)",marginBottom:2 }}>
-                        <span style={{ fontSize:14 }}>{org.country}</span>
-                        <span style={{ fontSize:13,fontWeight:500,color:"var(--txt)",flex:1 }}>{org.name}</span>
-                        <span style={{ fontSize:13,padding:"1px 6px",borderRadius:8,background:"var(--bg-card2)",color:"var(--txt3)",border:"1px solid var(--bdr)" }}>{org.type}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* 일일 점검 항목 */}
-                {item.id==="checklist" && (
-                  <div>
-                    {(checklist||[
-                      {time:"매일 08:00",task:"KrCERT 긴급 보안 공지 확인",priority:"critical",auto:true},
-                      {time:"매일 08:00",task:"CISA KEV 신규 등재 취약점 확인",priority:"critical",auto:true},
-                      {time:"매일 09:00",task:"NVD CVSS 9.0+ 신규 CVE 확인",priority:"high",auto:true},
-                      {time:"매주 월요일",task:"금융보안원 주간 위협 동향 검토",priority:"medium",auto:false},
-                      {time:"매월 1일",task:"SSL 인증서 30일 내 만료 자산 확인",priority:"high",auto:true},
-                    ]).map((item2,i)=>{
-                      const PC={"critical":"#F87171","high":"#FB923C","medium":"#FBBF24","low":"#4ADE80"};
-                      return (
-                        <div key={i} style={{ display:"flex",alignItems:"center",gap:10,padding:"9px 12px",borderRadius:6,
-                          background:i%2===0?"transparent":"var(--bg-card)",marginBottom:2 }}>
-                          <span style={{ width:5,height:5,borderRadius:"50%",background:PC[item2.priority]||"#94A3B8",flexShrink:0 }}/>
-                          <span style={{ fontSize:13,color:"var(--txt3)",minWidth:80,flexShrink:0 }}>{item2.time}</span>
-                          <span style={{ fontSize:13,color:"var(--txt)",flex:1 }}>{item2.task}</span>
-                          <span style={{ fontSize:13,padding:"1px 5px",borderRadius:4,
-                            background:item2.auto?"rgba(22,163,74,.15)":"var(--bg-card2)",
-                            color:item2.auto?"#4ADE80":"var(--txt3)" }}>
-                            {item2.auto?"자동":"수동"}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* 데이터베이스 */}
-                {item.id==="db" && (
-                  <div>
-                    {!dbStats ? (
-                      <div style={{ textAlign:"center",padding:"16px",color:"var(--txt3)",fontSize:11 }}>불러오는 중...</div>
-                    ) : (
-                      <div>
-                        {dbFile && (
-                          <div style={{ display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,marginBottom:12 }}>
-                            {[
-                              {l:"DB 경로",  v:dbFile.path?.split(/[\/]/).pop()||"—"},
-                              {l:"파일 크기",v:dbFile.size_human||"—"},
-                              {l:"수정일",   v:dbFile.modified_at?.slice(0,10)||"—"},
-                              {l:"접근일",   v:dbFile.accessed_at?.slice(0,10)||"—"},
-                            ].map(d=>(
-                              <div key={d.l} style={{ background:"var(--bg-card)",borderRadius:6,padding:"10px 12px",border:"1px solid var(--bdr)" }}>
-                                <div style={{ fontSize:13,color:"var(--txt3)",marginBottom:3 }}>{d.l}</div>
-                                <div style={{ fontSize:13,fontWeight:600,color:"var(--txt)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{d.v}</div>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        <div style={{ display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6 }}>
-                          {Object.entries(dbStats).filter(([k])=>!k.startsWith("_")).map(([k,v])=>(
-                            <div key={k} style={{ background:"var(--bg-card)",borderRadius:6,padding:"9px 12px",border:"1px solid var(--bdr)" }}>
-                              <div style={{ fontSize:13,color:"var(--txt3)",marginBottom:2,textTransform:"uppercase",letterSpacing:".04em" }}>{k}</div>
-                              <div style={{ fontSize:16,fontWeight:700,color:"var(--accent-text)" }}>{v?.toLocaleString?.()??v}</div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* 접속자 현황 */}
-                {item.id==="visitors" && (
-                  <div>
-                    {!visitors ? (
-                      <div style={{ textAlign:"center",padding:"16px",color:"var(--txt3)",fontSize:11 }}>불러오는 중...</div>
-                    ) : (
-                      <div>
-                        <div style={{ display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,marginBottom:12 }}>
-                          {[
-                            {l:"고유 접속자",v:visitors.total_unique_ips||0,c:"var(--accent-text)"},
-                            {l:"총 API 요청",v:visitors.total_requests||0,c:"#FBBF24"},
-                            {l:"현재 접속중",v:visitors.active_sessions?.filter(s=>s.is_active).length||0,c:"#4ADE80"},
-                            {l:"오류 응답",  v:(visitors.recent_logs||[]).filter(l=>l.status>=400).length,c:"#F87171"},
-                          ].map(k=>(
-                            <div key={k.l} style={{ background:"var(--bg-card)",borderRadius:6,padding:"10px 12px",border:"1px solid var(--bdr)" }}>
-                              <div style={{ fontSize:13,color:"var(--txt3)",marginBottom:3 }}>{k.l}</div>
-                              <div style={{ fontSize:18,fontWeight:700,color:k.c }}>{k.v}</div>
-                            </div>
-                          ))}
-                        </div>
-                        {/* 최근 접속자 목록 */}
-                        {(visitors.active_sessions||[]).slice(0,5).map((s,i)=>(
-                          <div key={i} style={{ display:"flex",alignItems:"center",gap:10,padding:"6px 10px",borderRadius:6,
-                            background:i%2===0?"transparent":"var(--bg-card)",marginBottom:2 }}>
-                            <span style={{ width:6,height:6,borderRadius:"50%",
-                              background:s.is_active?"#22C55E":"#6B7280",flexShrink:0,
-                              boxShadow:s.is_active?"0 0 4px #22C55E":"none" }}/>
-                            <code style={{ fontSize:13,color:"var(--accent-text)",minWidth:110 }}>{s.ip}</code>
-                            <span style={{ fontSize:13,color:"var(--txt2)",flex:1 }}>{s.browser} / {s.os}</span>
-                            <span style={{ fontSize:13,color:"var(--txt3)" }}>{s.last_seen?.slice(11)}</span>
-                            <span style={{ fontSize:13,color:"var(--txt3)" }}>{s.req_count}건</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <button onClick={loadVisitors}
-                      style={{ marginTop:8,padding:"5px 14px",borderRadius:5,border:"1px solid var(--bdr)",background:"transparent",color:"var(--txt3)",fontSize:13,cursor:"pointer" }}>
-                      ↻ 새로고침
-                    </button>
-                  </div>
-                )}
-
-              </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
+// v3.26.0_hotfix_016 - 인라인 SystemSettings 컴포넌트 제거됨 (정보보호 시스템설정과 중복)
 
 function DeptRow({ d, i, users, onDel }) {
   const [expanded, setExpanded] = React.useState(false);
@@ -4886,11 +4680,12 @@ export function PageAdmin({ onNav }) {
   const ROLE_LABELS = { admin:"관리자", manager:"팀장", user:"사용자", viewer:"읽기전용" };
   const ROLE_COLORS = { admin:"#F87171", manager:"#FBBF24", user:"#60A5FA", viewer:"#94A3B8" };
 
+  // v3.26.0_hotfix_016 - "시스템 설정" 탭 제거 (정보보호 시스템설정과 중복).
+  // 사용자·부서 관리 화면은 시스템 관리 대메뉴로 이동, 3개 탭만 유지.
   const TABS = [
     { id:"users",  icon:"👤", label:"사용자 관리" },
     { id:"depts",  icon:"🏢", label:"부서 관리" },
     { id:"bulk",   icon:"📋", label:"일괄 등록" },
-    { id:"system", icon:"🔧", label:"시스템 설정" },
   ];
 
   const iStyle = (k) => ({
@@ -4906,7 +4701,7 @@ export function PageAdmin({ onNav }) {
         <div style={{ width:40,height:40,borderRadius:10,background:"rgba(220,38,38,.1)",border:"1px solid rgba(220,38,38,.2)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:20 }}>🔧</div>
         <div>
           <div style={{ fontSize:16,fontWeight:700,color:"var(--txt)" }}>관리자</div>
-          <div style={{ fontSize:13,color:"var(--txt3)" }}>사용자·부서 관리 / 시스템 설정 / 보안 정책</div>
+          <div style={{ fontSize:13,color:"var(--txt3)" }}>사용자 · 부서 관리</div>
         </div>
       </div>
 
@@ -5378,8 +5173,7 @@ export function PageAdmin({ onNav }) {
         </div>
       )}
 
-      {/* ── 시스템 설정 ── */}
-      {tab==="system" && <SystemSettings API_BASE={API_BASE}/>}
+      {/* v3.26.0_hotfix_016 - 시스템 설정 탭 제거됨 (정보보호 시스템설정과 중복) */}
     </div>
   );
 }// ═══════════════════════════════════════════════════════════════

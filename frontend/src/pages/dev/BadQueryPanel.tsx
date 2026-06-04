@@ -8,6 +8,12 @@
  * 구조:
  *   좌측 480px: BadQuery 1줄 리스트 (severity 뱃지, issues, laptime)
  *   우측 flex-1: 원본 SQL + QueryTuningPanel (튜닝 후)
+ *
+ * v3.26.10_hotfix_058 - 레코드 줄 '튜닝중' 상태바:
+ *   본부장님 본질 - 튜닝 요청 후 다른 화면 갔다 오면 어느 쿼리가
+ *   돌고 있는지 목록에서 안 보임. 서버 /in-progress(hotfix_057)를
+ *   4초 폴링 → 진행중 쿼리 줄에 진행바 표시.
+ *   화면 이동/새로고침(F5)/다른 개발자 튜닝까지 전부 보임 (서버 기준).
  */
 import { useState, useEffect, useMemo, useCallback } from "react";
 import {
@@ -51,6 +57,8 @@ export default function BadQueryPanel({ fileId }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [filterSev, setFilterSev] = useState<Set<string>>(new Set(["critical", "warning", "info"]));
+  // v3.26.10_hotfix_058 - 진행중 AI 튜닝 query_id (서버 기준)
+  const [runningIds, setRunningIds] = useState<Set<number>>(new Set());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -73,6 +81,30 @@ export default function BadQueryPanel({ fileId }: Props) {
   }, [fileId]);
 
   useEffect(() => { load(); }, [load]);
+
+  // v3.26.10_hotfix_058 - 진행중 튜닝 4초 폴링 (서버 /in-progress)
+  //   진행중 건수가 줄어들면 = 어떤 튜닝이 끝남 → 목록 갱신 (✨ 반영)
+  useEffect(() => {
+    let alive = true;
+    let prevCount = -1;
+    async function poll() {
+      try {
+        const { data } = await api.get("/query-tuning/in-progress", {
+          params: { file_id: fileId },
+          timeout: 10000,
+        });
+        if (!alive) return;
+        const ids: number[] = data?.query_ids || [];
+        setRunningIds(new Set(ids));
+        if (prevCount > ids.length) load();
+        prevCount = ids.length;
+      } catch { /* 폴링은 조용히 실패 */ }
+    }
+    poll();
+    const t = setInterval(poll, 4000);
+    return () => { alive = false; clearInterval(t); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileId]);
 
   const filtered = useMemo(
     () => items.filter((it) => filterSev.has(it.severity)),
@@ -126,6 +158,12 @@ export default function BadQueryPanel({ fileId }: Props) {
 
   return (
     <div className="flex flex-col h-full">
+      {/* v3.26.10_hotfix_058 - 튜닝중 진행바 애니메이션 */}
+      <style>{`
+        .bqp-runbar{ height:100%; width:38%; background:rgb(79 70 229); border-radius:2px;
+          animation:bqpSlide 1.2s ease-in-out infinite; }
+        @keyframes bqpSlide{ 0%{ margin-left:-38%; } 100%{ margin-left:100%; } }
+      `}</style>
       {/* 상단 필터 + 통계 */}
       <div className="px-3 py-2 border-b border-border bg-surface2/40 flex items-center gap-2 text-xs">
         <Filter size={11} className="text-muted" />
@@ -149,6 +187,11 @@ export default function BadQueryPanel({ fileId }: Props) {
           color="rgb(37 99 235)"
         />
         <span className="text-muted text-[10px] ml-auto">{filtered.length}건 표시 / 총 {items.length}건</span>
+        {runningIds.size > 0 && (
+          <span className="text-[10px] font-semibold flex items-center gap-1" style={{ color: "rgb(79 70 229)" }}>
+            <Loader2 size={10} className="animate-spin" /> 튜닝중 {runningIds.size}건
+          </span>
+        )}
         <button onClick={load} className="btn-ghost text-[10px]">
           <RefreshCw size={10} /> 새로고침
         </button>
@@ -171,6 +214,7 @@ export default function BadQueryPanel({ fileId }: Props) {
                   key={it.query_id}
                   item={it}
                   selected={selectedId === it.query_id}
+                  running={runningIds.has(it.query_id)}
                   onClick={() => setSelectedId(it.query_id)}
                 />
               ))
@@ -252,9 +296,10 @@ function SevFilterBtn({ active, onClick, label, color }: any) {
 }
 
 
-function BadQueryRow({ item, selected, onClick }: {
+function BadQueryRow({ item, selected, running, onClick }: {
   item: BadQueryItem;
   selected: boolean;
+  running?: boolean;
   onClick: () => void;
 }) {
   const sevColor = severityColor(item.severity);
@@ -317,6 +362,20 @@ function BadQueryRow({ item, selected, onClick }: {
       <div className="text-[9px] mono text-muted truncate mt-0.5" title={item.sql_preview}>
         #{item.seq} · {item.sql_preview || "(SQL preview 없음)"}
       </div>
+
+      {/* v3.26.10_hotfix_058 - AI 튜닝 진행중 상태바 */}
+      {running && (
+        <div className="mt-1">
+          <div className="flex items-center gap-1 text-[9px] font-semibold"
+            style={{ color: "rgb(79 70 229)" }}>
+            <Loader2 size={9} className="animate-spin" /> AI 튜닝중...
+          </div>
+          <div style={{ height: 3, borderRadius: 2, overflow: "hidden",
+            background: "rgb(79 70 229 / 0.15)", marginTop: 2 }}>
+            <div className="bqp-runbar" />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

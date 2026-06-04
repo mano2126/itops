@@ -22,18 +22,25 @@ api.interceptors.request.use((config) => {
   // /debug-logs/* 경로는 자동으로 5분 timeout (개별 호출에서 안 적어도 안전)
   // v3.22.2 - /data-models/* 의 import도 14만 row 처리에 시간 소요 → 5분
   // v3.24.3 - /debug-logs POST (업로드)는 230MB+ 파일 처리에 시간 더 걸림 → 15분
+  // v3.26.0_hotfix_024 - /query-tuning/* 은 AI(LLM) 튜닝 호출.
+  //   7B 모델이 인라인뷰 多 무거운 쿼리를 튜닝하면 1~3분 소요.
+  //   30초 기본 timeout 으로는 "튜닝 요청 실패" → 5분으로 연장.
   if (!config.timeout || config.timeout === 30000) {
     const url = config.url || "";
     const method = (config.method || "get").toLowerCase();
     const isDebugLog = url.startsWith("/debug-logs") || url.includes("/debug-logs");
     const isDataModel = url.startsWith("/data-models") || url.includes("/data-models");
-    
+    const isQueryTuning = url.startsWith("/query-tuning") || url.includes("/query-tuning");
+
     if (isDebugLog && method === "post") {
       // 업로드 + 파싱 + DB 저장 = 5분 이상 가능 (230MB+ 압축)
       config.timeout = 15 * 60 * 1000;  // 15분
     } else if (isDebugLog) {
       config.timeout = 300000;  // 5분
     } else if (isDataModel) {
+      config.timeout = 300000;  // 5분
+    } else if (isQueryTuning) {
+      // AI 튜닝 - 7B 가 긴 SQL 출력에 분 단위 소요
       config.timeout = 300000;  // 5분
     }
   }

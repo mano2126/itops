@@ -9,6 +9,7 @@ import { useState, useEffect } from "react";
 import { Upload, FileSpreadsheet, CheckCircle2, AlertTriangle, Database, Trash2 } from "lucide-react";
 import api from "../../api/client";
 import { useFileDrop } from "../../hooks/useFileDrop";
+import UploadHistoryPanel from "../../components/UploadHistoryPanel";  // v3.26.0_hotfix_027
 
 type Mode = "new" | "legacy";
 
@@ -255,6 +256,12 @@ export default function DataModelImport() {
           </div>
         )}
       </div>
+
+      {/* v3.26.0_hotfix_027 - 최근 업로드 파일 목록 (받아서 수정 후 재업로드) */}
+      <UploadHistoryPanel
+        kind={mode === "new" ? "data_model" : "data_model_legacy"}
+        refreshKey={result ? JSON.stringify(result) : "init"}
+      />
 
       {/* 결과 */}
       {result && (

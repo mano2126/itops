@@ -96,8 +96,30 @@ interface Insights {
   }>;
 }
 
+// v3.26.0_hotfix_037 / v3.26.1_hotfix_038 - 트랜잭션 레벨 INPUT/OUTPUT
+interface TxnParam { name: string; value: string | null; name_kr?: string | null; value_kr?: string | null; line_no?: number | null; }
+interface TxnMultiData {
+  line_no?: number;
+  label?: string;
+  columns: string[];
+  columns_kr?: (string | null)[];
+  rows: any[][];
+  total_rows?: number;
+  truncated?: boolean;
+}
+interface TransactionData {
+  name: string;
+  tran_id?: string | null;
+  input: { params: TxnParam[]; json: Array<{ line_no?: number; json_text: string }>; param_count: number };
+  output: { params: TxnParam[]; param_count: number; multidata?: TxnMultiData[]; multidata_count?: number };
+}
+
+// 가상 노드 seq (실제 operation 과 절대 겹치지 않는 음수)
+// v3.26.1_hotfix_038 - INPUT/OUTPUT 합쳐 단일 노드
+const TXN_IO_SEQ = -100;
+
 interface Props {
-  data: { operations: Operation[]; insights: Insights } | null;
+  data: { operations: Operation[]; insights: Insights; transaction?: TransactionData } | null;
   onClose: () => void;
   centerInfo?: any;
   fileId?: number | null;
@@ -114,7 +136,13 @@ interface TreeNode {
 }
 
 // v3.24.5b - childrenBySeq 받아 O(1) 빌드
-function buildTree(ops: Operation[], childrenBySeq: Map<number, Operation[]>): TreeNode[] {
+// v3.26.0_hotfix_037 - 트랜잭션 INPUT 을 맨 위, OUTPUT 을 맨 아래
+//   가상 루트로 추가. 가상 노드는 음수 seq + __virtual 플래그로 구분.
+function buildTree(
+  ops: Operation[],
+  childrenBySeq: Map<number, Operation[]>,
+  transaction?: TransactionData,
+): TreeNode[] {
   const map: Record<number, TreeNode> = {};
   ops.forEach(o => { map[o.seq] = { op: o, children: [] }; });
   
@@ -127,6 +155,24 @@ function buildTree(ops: Operation[], childrenBySeq: Map<number, Operation[]>): T
       roots.push(node);
     }
   });
+
+  // v3.26.1_hotfix_038 - INPUT/OUTPUT 을 한 노드로 합침.
+  //   클릭하면 우측이 좌우분할(입력|출력) 한 페이지로 표시된다.
+  if (transaction) {
+    const txnName = transaction.name || "트랜잭션";
+    const virtualNode: TreeNode = {
+      op: {
+        seq: TXN_IO_SEQ,
+        operation_name: `${txnName}_IN/OUT`,
+        depth: 0,
+        parent_seq: null,
+        __virtual: "IO",
+        related_queries: [],
+      } as any,
+      children: [],
+    };
+    roots.unshift(virtualNode);
+  }
   return roots;
 }
 
@@ -187,7 +233,7 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
     return m;
   }, [operations]);
   
-  const tree = useMemo(() => buildTree(operations, childrenBySeq), [operations, childrenBySeq]);
+  const tree = useMemo(() => buildTree(operations, childrenBySeq, data?.transaction), [operations, childrenBySeq, data?.transaction]);
   
   const [openMap, setOpenMap] = useState<Record<number, boolean>>(() => {
     const m: Record<number, boolean> = {};
@@ -347,6 +393,8 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
   // 캐시 hit → 즉시 사용. miss → fetch 후 캐시.
   useEffect(() => {
     if (!fileId || selectedSeq === null) return;
+    // v3.26.0_hotfix_037 - 가상 노드(INPUT/OUTPUT, 음수 seq)는 detail fetch 안 함
+    if (selectedSeq < 0) return;
     if (detailMap.has(selectedSeq)) return;  // 이미 받음
     if (detailFetchingRef.current.has(selectedSeq)) return;  // fetch 중
     
@@ -800,6 +848,15 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
             </div>
             
             <div className="flex-1 overflow-y-auto">
+              {/* v3.26.0_hotfix_037 - INPUT/OUTPUT 가상 노드 선택 시 트랜잭션 패널 */}
+              {/* v3.26.1_hotfix_038 - IN/OUT 가상 노드 선택 시 좌우분할 트랜잭션 패널 */}
+              {selectedSeq === TXN_IO_SEQ ? (
+                <TransactionPanel
+                  transaction={data?.transaction}
+                  fontSize={fontSize}
+                />
+              ) : (
+              <>
               {tab === "detail" && (selectedOp ? <DetailPanel op={selectedOp} fontSize={fontSize} /> : (
                 <div className="flex-1 flex items-center justify-center text-muted text-center p-8">
                   <div><Box size={32} className="mx-auto mb-2 opacity-40" />좌측 트리에서 노드를 선택하세요</div>
@@ -831,6 +888,8 @@ export default function HierarchyBusinessPopup({ data, onClose, centerInfo, file
               )}
               {tab === "summary" && insights && (
                 <SummaryPanel insights={insights} jumpToOp={jumpToOp} fontSize={fontSize} />
+              )}
+              </>
               )}
             </div>
           </div>
@@ -955,6 +1014,31 @@ const TreeNodeView = memo(function TreeNodeView(props: TreeNodeViewProps) {
   const { node, isLast, openMap, setOpenMap, selectedSeq, setSelectedSeq,
     highlightSeq, markerCountBySeq, search, fontSize } = props;
   const o = node.op;
+
+  // v3.26.1_hotfix_038 - 가상 노드(IN/OUT)는 전용 렌더
+  const virtualKind = (o as any).__virtual as ("IO" | undefined);
+  if (virtualKind) {
+    const isSel = selectedSeq === o.seq;
+    return (
+      <div className="relative">
+        <div
+          onClick={() => setSelectedSeq(o.seq)}
+          className={`relative flex items-center gap-1.5 py-1 pr-2 cursor-pointer rounded transition-colors ${
+            isSel ? "bg-brand/15" : "hover:bg-surface2/40"
+          }`}
+          style={{ paddingLeft: 12, fontSize }}>
+          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-sm shrink-0"
+            style={{ background: "rgb(13 148 136)", color: "white" }}>IN</span>
+          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-sm shrink-0"
+            style={{ background: "rgb(79 70 229)", color: "white" }}>OUT</span>
+          <span className="mono font-bold truncate" title={o.operation_name || ""}>
+            {o.operation_name}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   const open = !!openMap[o.seq];
   const hasChildren = node.children.length > 0;
   const isSelected = selectedSeq === o.seq;
@@ -2478,5 +2562,195 @@ function Highlight({ text, q }: { text: string; q: string }) {
       </mark>
       {text.slice(i + q.length)}
     </>
+  );
+}
+
+
+// ──────────────────────────────────────────────────────────────
+// v3.26.1_hotfix_038 - 트랜잭션 INPUT/OUTPUT 좌우분할 패널.
+//   왼쪽 트리의 가상 노드(특별금리변경취소_IN/OUT)를 클릭하면
+//   우측 한 페이지를 좌우로 나눠 INPUT(좌) / OUTPUT(우)를 동시 표시.
+//   - 변수는 한글명(크게) + 영문명(작게) 함께 표시.
+//   - 출력이 다건(multidata)이면 리스트(행 목록) 표로.
+//   - 각 절반은 독립 세로 스크롤.
+// ──────────────────────────────────────────────────────────────
+function TransactionPanel({ transaction, fontSize }: {
+  transaction?: TransactionData;
+  fontSize: number;
+}) {
+  const [jsonOpen, setJsonOpen] = useState(false);
+
+  if (!transaction) {
+    return (
+      <div className="flex-1 flex items-center justify-center text-muted text-center p-8">
+        <div><Box size={32} className="mx-auto mb-2 opacity-40" />트랜잭션 입출력 정보가 없습니다</div>
+      </div>
+    );
+  }
+
+  function copyText(t: string | null) {
+    copyToClipboard(t ?? "", "복사됨");
+  }
+
+  const inParams = transaction.input?.params || [];
+  const inJson = transaction.input?.json || [];
+  const outParams = transaction.output?.params || [];
+  const outMulti = transaction.output?.multidata || [];
+
+  // 변수 1건 행 (한글명 크게 + 영문명 작게)
+  const ParamRow = ({ p }: { p: TxnParam }) => (
+    <tr className="border-t border-border/30 hover:bg-surface2/40 align-top">
+      <td className="px-2 py-1" style={{ width: "42%" }}>
+        <div className="font-semibold" style={{ wordBreak: "break-all" }}>
+          {p.name_kr || p.name}
+        </div>
+        {p.name_kr && (
+          <div className="mono text-muted" style={{ fontSize: fontSize - 3, wordBreak: "break-all" }}>
+            {p.name}
+          </div>
+        )}
+      </td>
+      <td className="px-2 py-1 mono" style={{ wordBreak: "break-all" }}>
+        {p.value ?? <span className="text-muted">(null)</span>}
+        {p.value_kr && (
+          <span className="ml-1 text-[10px]" style={{ color: "rgb(13 148 136)" }}>
+            ({p.value_kr})
+          </span>
+        )}
+      </td>
+      <td className="px-1 py-1" style={{ width: 26 }}>
+        <button onClick={() => copyText(p.value)} className="btn-ghost text-[9px]" title="값 복사">📋</button>
+      </td>
+    </tr>
+  );
+
+  // KEY|VALUE 변수 표
+  const ParamTable = ({ params, empty }: { params: TxnParam[]; empty: string }) => (
+    params.length === 0 ? (
+      <div className="text-[11px] text-muted p-3 text-center border border-border/40 rounded">{empty}</div>
+    ) : (
+      <div className="border border-border/40 rounded overflow-hidden">
+        <table className="w-full" style={{ fontSize: fontSize - 1 }}>
+          <thead>
+            <tr className="bg-surface2/60">
+              <th className="text-left px-2 py-1 font-semibold text-muted">항목</th>
+              <th className="text-left px-2 py-1 font-semibold text-muted">값</th>
+              <th style={{ width: 26 }} />
+            </tr>
+          </thead>
+          <tbody>
+            {params.map((p, i) => <ParamRow key={`${p.name}-${i}`} p={p} />)}
+          </tbody>
+        </table>
+      </div>
+    )
+  );
+
+  // 다건(multidata) 리스트 표 - 헤더 + N행
+  const MultiTable = ({ md, idx }: { md: TxnMultiData; idx: number }) => {
+    const cols = md.columns || [];
+    const colsKr = md.columns_kr || [];
+    const rows = md.rows || [];
+    return (
+      <div className="border border-border/40 rounded overflow-hidden">
+        <div className="px-2 py-1 bg-surface2/60 flex items-center gap-2">
+          <span className="font-semibold text-[11px]">{md.label || `결과 목록 ${idx + 1}`}</span>
+          <span className="text-[10px] text-muted ml-auto">
+            총 {md.total_rows ?? rows.length}건
+            {md.truncated && " (일부)"}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full" style={{ fontSize: fontSize - 2 }}>
+            <thead>
+              <tr className="bg-surface2/40">
+                {cols.map((c, ci) => (
+                  <th key={ci} className="text-left px-2 py-1 font-semibold text-muted whitespace-nowrap">
+                    <div>{colsKr[ci] || c}</div>
+                    {colsKr[ci] && <div className="mono" style={{ fontSize: fontSize - 4 }}>{c}</div>}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.length === 0 ? (
+                <tr><td colSpan={cols.length || 1} className="text-center text-muted py-3 text-[11px]">행 없음</td></tr>
+              ) : rows.map((r, ri) => (
+                <tr key={ri} className="border-t border-border/30 hover:bg-surface2/40">
+                  {(Array.isArray(r) ? r : [r]).map((cell, ci) => (
+                    <td key={ci} className="px-2 py-1 mono whitespace-nowrap">{String(cell ?? "")}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex h-full" style={{ fontSize }}>
+      {/* ── 좌: INPUT ── */}
+      <div className="overflow-y-auto p-3 space-y-2" style={{ width: "50%", flexShrink: 0 }}>
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-sm"
+            style={{ background: "rgb(13 148 136)", color: "white" }}>최초 입력</span>
+          <span className="font-bold">{transaction.name}_INPUT</span>
+          <span className="text-[10px] text-muted ml-auto">{inParams.length}건</span>
+        </div>
+        <ParamTable params={inParams} empty="입력 변수가 없습니다" />
+        {inJson.length > 0 && (
+          <div>
+            <button onClick={() => setJsonOpen(o => !o)}
+              className="flex items-center gap-1 text-[10px] font-semibold text-muted hover:text-text">
+              {jsonOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              원문 메시지 (JSON) {inJson.length}건
+            </button>
+            {jsonOpen && (
+              <div className="mt-1 space-y-2">
+                {inJson.map((j, i) => (
+                  <div key={i}>
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <span className="text-[9px] text-muted mono">line {j.line_no ?? "?"}</span>
+                      <button onClick={() => copyText(j.json_text)}
+                        className="btn-ghost text-[9px]" title="JSON 복사">📋 복사</button>
+                    </div>
+                    <pre className="bg-surface2/40 p-2 rounded mono whitespace-pre-wrap break-all max-h-72 overflow-auto border border-border/40"
+                      style={{ fontSize: fontSize - 1 }}>{j.json_text}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ── 가운데 구분선 ── */}
+      <div style={{ width: 1, background: "rgb(var(--c-border))", flexShrink: 0 }} />
+
+      {/* ── 우: OUTPUT ── */}
+      <div className="overflow-y-auto p-3 space-y-2" style={{ width: "50%", flexShrink: 0 }}>
+        <div className="flex items-center gap-2">
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-sm"
+            style={{ background: "rgb(79 70 229)", color: "white" }}>최종 출력</span>
+          <span className="font-bold">{transaction.name}_OUTPUT</span>
+          <span className="text-[10px] text-muted ml-auto">
+            {outParams.length > 0 && `${outParams.length}건`}
+            {outMulti.length > 0 && ` · 목록 ${outMulti.length}`}
+          </span>
+        </div>
+        {/* 단일 결과 (KEY|VALUE) */}
+        {(outParams.length > 0 || outMulti.length === 0) && (
+          <ParamTable params={outParams} empty="출력 변수가 없습니다" />
+        )}
+        {/* 다건 결과 (리스트) */}
+        {outMulti.length > 0 && (
+          <div className="space-y-2">
+            {outMulti.map((md, i) => <MultiTable key={i} md={md} idx={i} />)}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

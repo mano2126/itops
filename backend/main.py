@@ -362,6 +362,7 @@ from api import (
     system_settings_router, advisor_router,  # v3.25.0
     query_tuning_router,  # v3.25.8
     mdd_router,  # v3.26.0 - MDD/Flow/Index advisor - AI 쿼리 튜닝
+    rack_router,  # v3.26.3_hotfix_040 - 전산실 실장도
 )
 
 
@@ -776,6 +777,7 @@ app.include_router(debug_log_router.dict_router)  # v0.99 - 디버그 사전
 app.include_router(system_settings_router.router)
 app.include_router(advisor_router.router)
 app.include_router(query_tuning_router.router)  # v3.25.8
+app.include_router(rack_router.router)  # v3.26.3_hotfix_040 - 전산실 실장도
 app.include_router(mdd_router.router)  # v3.26.0
 app.include_router(mdd_router.ns_router)  # v3.26.0
 
